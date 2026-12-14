@@ -78,6 +78,28 @@ export const DEFAULT_PALETTE = [
     '#fb7185'
 ];
 
+export const TEXT_FONTS = [
+    { key: 'Plus Jakarta Sans', label: 'Jakarta', stack: '"Plus Jakarta Sans", "Inter", -apple-system, sans-serif' },
+    { key: 'Caveat', label: 'Caveat', stack: '"Caveat", cursive' },
+    { key: 'JetBrains Mono', label: 'Mono', stack: '"JetBrains Mono", monospace' },
+    { key: 'Lora', label: 'Lora', stack: '"Lora", Georgia, serif' },
+    { key: 'Space Grotesk', label: 'Grotesk', stack: '"Space Grotesk", "Inter", sans-serif' }
+];
+
+export function getTextFontStack(fontFamily) {
+    const found = TEXT_FONTS.find((f) => f.key === fontFamily);
+    return found ? found.stack : TEXT_FONTS[0].stack;
+}
+
+export function getCanvasFontSpec(fontFamily, fontSize = 16, scale = 1) {
+    const key = TEXT_FONTS.some((f) => f.key === fontFamily) ? fontFamily : 'Plus Jakarta Sans';
+    const px = fontSize * scale;
+    let weight = fontSize >= 20 ? 600 : 400;
+    if (key === 'Caveat') weight = fontSize >= 20 ? 700 : 500;
+    const stack = getTextFontStack(key);
+    return `${weight} ${px}px ${stack}`;
+}
+
 export const BACKUP_REMINDER_DAYS = 7;
 export const BACKUP_REMINDER_MS = BACKUP_REMINDER_DAYS * 24 * 60 * 60 * 1000;
 

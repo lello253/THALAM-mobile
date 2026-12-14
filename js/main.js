@@ -1830,10 +1830,13 @@ async function bootstrap() {
             images: [],
             cards: [{
                 id: 'c_welcome',
-                wx: -135,
+                wx: -150,
                 wy: -70,
-                width: 270,
-                text: 'Lavagna infinita pronta.\n• Disegna a mano libera con tratto reattivo a pressione/velocità o tieni fermo per raddrizzare forme\n• Cambia sfondo foglio dalla barra laterale (Ossidiana, Carta Bianca, Avorio, Ardesia)\n• Attiva Solo Penna per il Palm Rejection; doppio tap a 2/3 dita per Undo/Redo'
+                width: 320,
+                fontSize: 16,
+                fontFamily: 'Plus Jakarta Sans',
+                textColor: 'ink-auto',
+                text: 'Lavagna infinita pronta.\n• Disegna a mano libera o seleziona con il Lazo per convertire la scrittura in testo\n• Doppio tap su qualsiasi testo per modificarlo, cambiare font o dimensione\n• Attiva Solo Penna per il Palm Rejection; doppio tap a 2/3 dita per Undo/Redo'
             }],
             viewport: { x: 0, y: 0, zoom: 1.0 }
         };

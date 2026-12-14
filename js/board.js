@@ -1,15 +1,17 @@
 // ============================================================================
-// THALAM // CONTROLLER LAVAGNA INFINITA (ZERO-LATENCY rAF INK ENGINE,
-//           PALM REJECTION, LAZO, UNDO/REDO, SBLOCCO IMMAGINI & HSV PICKER)
+// THALAM // CONTROLLER LAVAGNA INFINITA (TESTO LIBERO SU CANVAS, MULTI-FONT,
+//           FAST O(1) LIVE INK + POLIGONO FINALE, PALM REJECTION, LAZO & OCR)
 // ============================================================================
 
-import { PAPER_THEMES, DEFAULT_PALETTE, escapeHTML } from './db.js';
 import {
-    OneEuroFilter2D,
-    DEFAULT_PEN_THINNING,
-    DEFAULT_VELOCITY_INFLUENCE,
-    buildStrokePolygon,
-    fillPolygonOnContext,
+    PAPER_THEMES,
+    DEFAULT_PALETTE,
+    TEXT_FONTS,
+    getTextFontStack,
+    getCanvasFontSpec,
+    escapeHTML
+} from './db.js';
+import {
     renderStrokeToContext,
     resolveInkColor,
     recognizeAndSnapShape,
@@ -23,11 +25,9 @@ import { recognizeHandwriting } from './ocr-engine.js';
 const MAX_BOARD_ZOOM = 10.0; // 1000%
 const MIN_BOARD_ZOOM = 0.25; // 25%
 const MAX_HISTORY = 60;
-const LONG_STROKE_THRESHOLD = 90;
-const LONG_STROKE_TAIL_WINDOW = 28;
 const IMAGE_LONG_PRESS_MS = 420;
-const MIN_CARD_WIDTH = 180;
-const MAX_CARD_WIDTH = 680;
+const MIN_TEXT_WIDTH = 160;
+const MAX_TEXT_WIDTH = 680;
 
 const ICON_GRIP_SVG = `<svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="6" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="18" r="1"/></svg>`;
 const ICON_CHECK_SVG = `<svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>`;
@@ -36,7 +36,7 @@ const ICON_RESIZE_SVG = `<svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="n
 const ICON_BOLT_XS = `<svg style="width:12px;height:12px;flex-shrink:0;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>`;
 
 // ----------------------------------------------------------------------------
-// HELPER CONVERSIONE COLORE HSV <-> HEX
+// HELPER CONVERSIONE COLORE HSV <-> HEX & WORD-WRAP TESTO SU CANVAS
 // ----------------------------------------------------------------------------
 function hsvToRgb(h, s, v) {
     const c = v * s;
@@ -86,6 +86,30 @@ function cloneCards(cards) {
 
 function cloneImagesShallow(images) {
     return images.map((img) => ({ ...img }));
+}
+
+function wrapTextLinesForCanvas(ctx, text, maxWidth) {
+    const rawLines = String(text || '').split('\n');
+    const out = [];
+    for (const raw of rawLines) {
+        if (!raw) {
+            out.push('');
+            continue;
+        }
+        const words = raw.split(' ');
+        let line = '';
+        for (const w of words) {
+            const test = line ? `${line} ${w}` : w;
+            if (ctx.measureText(test).width > maxWidth && line) {
+                out.push(line);
+                line = w;
+            } else {
+                line = test;
+            }
+        }
+        if (line) out.push(line);
+    }
+    return out.length > 0 ? out : [''];
 }
 
 function compressAndLoadImage(fileOrBlob) {
@@ -144,33 +168,18 @@ export function createBoardController({
     onOpenWikiLink
 }) {
     const infCtx = infCanvas.getContext('2d', { alpha: true });
+    // Contesto 2D standard (senza desynchronized) per evitare micro-scatti di compositing su Chrome Android
+    const liveCtx = liveCanvas.getContext('2d', { alpha: true });
 
-    // Feature detection bassa latenza { desynchronized: true } sul canvas live
-    let liveCtx = null;
-    try {
-        liveCtx = liveCanvas.getContext('2d', { alpha: true, desynchronized: true });
-    } catch {
-        liveCtx = null;
-    }
-    if (!liveCtx) {
-        liveCtx = liveCanvas.getContext('2d', { alpha: true });
-    }
+    // Offscreen canvas per misurazione testo affidabile indipendente dallo stato di infCtx
+    const measureCtx = document.createElement('canvas').getContext('2d');
 
-    // Buffer offscreen per consolidamento incrementale tratti lunghi (> 90 punti)
-    const bakedLiveCanvas = document.createElement('canvas');
-    const bakedLiveCtx = bakedLiveCanvas.getContext('2d', { alpha: true });
-    let liveBakedUpToIdx = 0;
-
-    // Scheduler rAF decoupled per il layer live
+    // Scheduler rAF per overlay e gestione live incrementale O(1)
     let liveRafId = null;
-    let pendingPredictedPoints = null;
+    let liveStrokeRenderedIdx = 0;
 
     let infW = 0;
     let infH = 0;
-    let currentDpr = 1;
-
-    // Filtro One Euro tarato per reattività immediata (minCutoff = 3.2, beta = 0.03)
-    const filter2D = new OneEuroFilter2D(3.2, 0.03, 1.0);
 
     const state = {
         cam: { x: 0, y: 0, zoom: 1.0 },
@@ -183,11 +192,11 @@ export function createBoardController({
         snapDelayMs: 450,
         customPalette: [...DEFAULT_PALETTE],
         strokes: [],
-        cards: [],
+        cards: [], // Mantenuto 'cards' per retrocompatibilità 100% con ThalamVaultDB_v1
         images: [],
         imageEditMode: false,
 
-        // Stato scrittura / interazione live
+        // Stato scrittura live
         activeStroke: null,
         activeStrokePointerId: null,
         activeStrokeStartTime: 0,
@@ -204,7 +213,7 @@ export function createBoardController({
         snapTimer: null,
         snappedCurrent: false,
 
-        // Riconoscitore doppio tap 2/3 dita per Undo/Redo
+        // Gesti multi-dito (2 dita = Undo, 3 dita = Redo)
         touchGesture: {
             maxFingers: 0,
             startTime: 0,
@@ -228,6 +237,26 @@ export function createBoardController({
             lastTapY: 0
         },
 
+        // Selezione & editing testo libero su canvas
+        textSelection: {
+            selectedId: null,
+            editingId: null,
+            beforeEditSnapshot: null,
+            dragMode: null, // 'move' | 'resize'
+            dragPointerId: null,
+            startX: 0,
+            startY: 0,
+            startWx: 0,
+            startWy: 0,
+            startW: 260,
+            moved: false,
+            beforeDragSnapshot: null,
+            lastTapId: null,
+            lastTapTime: 0,
+            lastTapX: 0,
+            lastTapY: 0
+        },
+
         // Strumento Lazo
         lasso: {
             drawing: false,
@@ -240,19 +269,73 @@ export function createBoardController({
             beforeSnapshots: null
         },
 
-        // Stack Undo / Redo completo
+        // Stack Undo / Redo
         undoStack: [],
         redoStack: []
     };
 
-    // Stato Color Picker HSV
+    // Stato Color Picker HSV & OCR
     const hsv = { h: 199, s: 0.50, v: 0.99 };
     let hsvDragging = false;
     let hsvTarget = 'pen';
-
-    // Stato drag immagini & schede testo
     let activeImageInteraction = null;
-    let activeCardDrag = null;
+    let ocrPendingContext = null;
+    let ocrSelectedFontSize = 16;
+    let ocrSelectedFontFamily = 'Plus Jakarta Sans';
+    let ocrBusy = false;
+
+    // Singolo editor trasparente riutilizzabile + barra wikilinks per testo selezionato
+    let inlineTextareaEl = null;
+    let selectedWikilinksEl = null;
+
+    function ensureInlineTextEditorDOM() {
+        if (inlineTextareaEl && inlineTextareaEl.isConnected) return;
+        spatialCardsLayer.innerHTML = '';
+
+        const ta = document.createElement('textarea');
+        ta.id = 'canvas-text-editor';
+        ta.className = 'canvas-text-editor hidden';
+        ta.rows = 1;
+        ta.spellcheck = false;
+        ta.placeholder = 'Scrivi...';
+
+        ta.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+        ta.addEventListener('input', () => {
+            const card = getActiveTextCard();
+            if (!card) return;
+            card.text = ta.value;
+            autoSizeInlineTextarea();
+            positionCardFormatToolbar();
+            renderSelectedTextWikiLinks(card);
+            if (onScheduleSave) onScheduleSave();
+        });
+        ta.addEventListener('blur', () => {
+            commitInlineTextEdit();
+        });
+        ta.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Escape') {
+                ev.preventDefault();
+                ta.blur();
+            }
+        });
+
+        const linksDiv = document.createElement('div');
+        linksDiv.id = 'selected-text-wikilinks';
+        linksDiv.className = 'selected-text-wikilinks hidden';
+        linksDiv.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+        linksDiv.addEventListener('click', (ev) => {
+            const badge = ev.target.closest('[data-card-wikilink]');
+            if (badge && onOpenWikiLink) {
+                ev.stopPropagation();
+                onOpenWikiLink(badge.dataset.cardWikilink);
+            }
+        });
+
+        spatialCardsLayer.appendChild(ta);
+        spatialCardsLayer.appendChild(linksDiv);
+        inlineTextareaEl = ta;
+        selectedWikilinksEl = linksDiv;
+    }
 
     // ------------------------------------------------------------------------
     // COORDINATE & CAMERA
@@ -278,6 +361,530 @@ export function createBoardController({
         state.cam.zoom = clampedZoom;
         state.cam.x = wx - (fx - infW / 2) / clampedZoom;
         state.cam.y = wy - (fy - infH / 2) / clampedZoom;
+    }
+
+    // ------------------------------------------------------------------------
+    // LAYOUT & RENDERING TESTO LIBERO SU CANVAS
+    // ------------------------------------------------------------------------
+    function measureTextCardLayout(card) {
+        const width = card.width || 260;
+        const fontSize = card.fontSize || 16;
+        const fontFamily = card.fontFamily || 'Plus Jakarta Sans';
+        const lineHeight = Math.round(fontSize * 1.42);
+        measureCtx.font = getCanvasFontSpec(fontFamily, fontSize, 1);
+        const lines = wrapTextLinesForCanvas(measureCtx, card.text || '', width);
+        const height = Math.max(lineHeight, lines.length * lineHeight);
+        return {
+            wx: card.wx,
+            wy: card.wy,
+            width,
+            height,
+            lines,
+            lineHeight,
+            fontSize,
+            fontFamily
+        };
+    }
+
+    function renderFreeTextsOnCanvas() {
+        for (const card of state.cards) {
+            if (card.id === state.textSelection.editingId) continue;
+            if (!card.text || !card.text.trim()) continue;
+
+            const layout = measureTextCardLayout(card);
+            const sp = worldToScreen(layout.wx, layout.wy);
+            const screenW = layout.width * state.cam.zoom;
+            const screenH = layout.height * state.cam.zoom;
+            if (sp.x + screenW < -40 || sp.x > infW + 40 || sp.y + screenH < -40 || sp.y > infH + 40) {
+                continue;
+            }
+
+            const color = resolveInkColor(card.textColor || 'ink-auto', state.paperTheme, false);
+            infCtx.save();
+            infCtx.fillStyle = color;
+            infCtx.font = getCanvasFontSpec(layout.fontFamily, layout.fontSize, state.cam.zoom);
+            infCtx.textBaseline = 'top';
+
+            const lineStep = layout.lineHeight * state.cam.zoom;
+            let ty = sp.y;
+            for (let i = 0; i < layout.lines.length; i++) {
+                infCtx.fillText(layout.lines[i], sp.x, ty);
+                ty += lineStep;
+            }
+            infCtx.restore();
+        }
+    }
+
+    function findTextAtWorldPoint(wx, wy) {
+        const pad = 8 / state.cam.zoom;
+        for (let i = state.cards.length - 1; i >= 0; i--) {
+            const card = state.cards[i];
+            if (!card.text || !card.text.trim()) continue;
+            const layout = measureTextCardLayout(card);
+            if (
+                wx >= layout.wx - pad &&
+                wx <= layout.wx + layout.width + pad &&
+                wy >= layout.wy - pad &&
+                wy <= layout.wy + layout.height + pad
+            ) {
+                return card;
+            }
+        }
+        return null;
+    }
+
+    function hitTestSelectedTextHandle(sx, sy) {
+        const selId = state.textSelection.selectedId;
+        if (!selId || state.textSelection.editingId === selId) return null;
+        const card = state.cards.find((c) => c.id === selId);
+        if (!card) return null;
+
+        const layout = measureTextCardLayout(card);
+        const tl = worldToScreen(layout.wx, layout.wy);
+        const br = worldToScreen(layout.wx + layout.width, layout.wy + layout.height);
+        const handleX = br.x + 8;
+        const handleY = (tl.y + br.y) * 0.5;
+
+        if (Math.hypot(sx - handleX, sy - handleY) <= 18) return 'resize';
+        if (sx >= tl.x - 8 && sx <= br.x + 8 && sy >= tl.y - 8 && sy <= br.y + 8) return 'move';
+        return null;
+    }
+
+    function getActiveTextCard() {
+        const id = state.textSelection.editingId || state.textSelection.selectedId;
+        if (!id) return null;
+        return state.cards.find((c) => c.id === id) || null;
+    }
+
+    function autoSizeInlineTextarea() {
+        if (!inlineTextareaEl) return;
+        inlineTextareaEl.style.height = 'auto';
+        inlineTextareaEl.style.height = `${Math.max(28, inlineTextareaEl.scrollHeight)}px`;
+    }
+
+    function syncInlineTextareaTransform() {
+        if (!inlineTextareaEl || !state.textSelection.editingId) return;
+        const card = state.cards.find((c) => c.id === state.textSelection.editingId);
+        if (!card) return;
+
+        const sp = worldToScreen(card.wx, card.wy);
+        const fontSize = card.fontSize || 16;
+        const fontFamily = card.fontFamily || 'Plus Jakarta Sans';
+        const resolved = resolveInkColor(card.textColor || 'ink-auto', state.paperTheme, false);
+
+        inlineTextareaEl.style.left = `${sp.x}px`;
+        inlineTextareaEl.style.top = `${sp.y}px`;
+        inlineTextareaEl.style.width = `${card.width || 260}px`;
+        inlineTextareaEl.style.transform = `scale(${state.cam.zoom})`;
+        inlineTextareaEl.style.fontFamily = getTextFontStack(fontFamily);
+        inlineTextareaEl.style.fontSize = `${fontSize}px`;
+        inlineTextareaEl.style.fontWeight = fontFamily === 'Caveat'
+            ? (fontSize >= 20 ? '700' : '500')
+            : (fontSize >= 20 ? '600' : '400');
+        inlineTextareaEl.style.lineHeight = `${Math.round(fontSize * 1.42)}px`;
+        inlineTextareaEl.style.color = resolved;
+        autoSizeInlineTextarea();
+    }
+
+    function renderSelectedTextWikiLinks(card) {
+        if (!selectedWikilinksEl) return;
+        if (!card || !card.text) {
+            selectedWikilinksEl.classList.add('hidden');
+            selectedWikilinksEl.innerHTML = '';
+            return;
+        }
+        const regex = /\[\[([^\]]+)\]\]/g;
+        const titles = [];
+        const seen = new Set();
+        let match;
+        while ((match = regex.exec(card.text)) !== null) {
+            const clean = match[1].trim();
+            const key = clean.toLowerCase();
+            if (clean && !seen.has(key)) {
+                seen.add(key);
+                titles.push(clean);
+            }
+        }
+        if (titles.length === 0) {
+            selectedWikilinksEl.classList.add('hidden');
+            selectedWikilinksEl.innerHTML = '';
+            return;
+        }
+
+        const layout = measureTextCardLayout(card);
+        const tl = worldToScreen(layout.wx, layout.wy);
+        const br = worldToScreen(layout.wx + layout.width, layout.wy + layout.height);
+
+        selectedWikilinksEl.innerHTML = titles.map((t) => `
+            <button type="button" data-card-wikilink="${escapeHTML(t)}" class="card-wikilink-badge">
+                ${ICON_BOLT_XS}
+                <span class="truncate" style="max-width:160px;">${escapeHTML(t)}</span>
+            </button>
+        `).join('');
+        selectedWikilinksEl.classList.remove('hidden');
+        selectedWikilinksEl.style.left = `${Math.max(12, Math.min(infW - 220, tl.x))}px`;
+        selectedWikilinksEl.style.top = `${Math.min(infH - 42, br.y + 10)}px`;
+    }
+
+    function openInlineTextEditor(card) {
+        if (!card) return;
+        ensureInlineTextEditorDOM();
+        clearLassoSelection(false);
+        state.textSelection.selectedId = card.id;
+        state.textSelection.editingId = card.id;
+        state.textSelection.beforeEditSnapshot = cloneCards(state.cards);
+
+        inlineTextareaEl.value = card.text || '';
+        inlineTextareaEl.classList.remove('hidden');
+        syncInlineTextareaTransform();
+        renderInfiniteBoard();
+        renderLiveOverlayNow();
+        positionCardFormatToolbar();
+        renderSelectedTextWikiLinks(card);
+
+        requestAnimationFrame(() => {
+            if (!inlineTextareaEl) return;
+            inlineTextareaEl.focus();
+            const len = inlineTextareaEl.value.length;
+            inlineTextareaEl.setSelectionRange(len, len);
+            autoSizeInlineTextarea();
+            positionCardFormatToolbar();
+        });
+    }
+
+    function commitInlineTextEdit() {
+        const editId = state.textSelection.editingId;
+        if (!editId) return;
+        const card = state.cards.find((c) => c.id === editId);
+        const beforeSnap = state.textSelection.beforeEditSnapshot;
+
+        state.textSelection.editingId = null;
+        state.textSelection.beforeEditSnapshot = null;
+
+        if (inlineTextareaEl) {
+            if (card) card.text = inlineTextareaEl.value;
+            inlineTextareaEl.classList.add('hidden');
+        }
+
+        // Se il testo è rimasto vuoto, rimuove automaticamente l'elemento
+        if (card && !card.text.trim()) {
+            state.cards = state.cards.filter((c) => c.id !== editId);
+            if (state.textSelection.selectedId === editId) {
+                state.textSelection.selectedId = null;
+            }
+            hideCardFormatToolbar();
+        } else {
+            // Deseleziona pulitamente al blur, lasciando il testo libero sul canvas
+            state.textSelection.selectedId = null;
+            hideCardFormatToolbar();
+        }
+
+        if (beforeSnap && JSON.stringify(beforeSnap) !== JSON.stringify(state.cards)) {
+            pushHistory({ type: 'cards_change', before: beforeSnap, after: cloneCards(state.cards) });
+            if (onScheduleSave) onScheduleSave();
+        }
+
+        renderInfiniteBoard();
+        renderLiveOverlayNow();
+    }
+
+    function selectTextCard(card) {
+        if (!card) {
+            clearTextSelection();
+            return;
+        }
+        clearLassoSelection(false);
+        state.textSelection.selectedId = card.id;
+        renderLiveOverlayNow();
+        positionCardFormatToolbar();
+        renderSelectedTextWikiLinks(card);
+    }
+
+    function clearTextSelection() {
+        if (state.textSelection.editingId) {
+            commitInlineTextEdit();
+            return;
+        }
+        state.textSelection.selectedId = null;
+        state.textSelection.dragMode = null;
+        hideCardFormatToolbar();
+        if (selectedWikilinksEl) selectedWikilinksEl.classList.add('hidden');
+        renderLiveOverlayNow();
+    }
+
+    function syncCardFormatToolbarUI(card) {
+        if (!cardFormatToolbar || !card) return;
+        const curSize = card.fontSize || 16;
+        const curColor = (card.textColor || 'ink-auto').toLowerCase();
+        const curFont = card.fontFamily || 'Plus Jakarta Sans';
+
+        cardFormatToolbar.querySelectorAll('[data-card-size]').forEach((btn) => {
+            btn.classList.toggle('is-active', parseInt(btn.dataset.cardSize, 10) === curSize);
+        });
+        cardFormatToolbar.querySelectorAll('[data-card-color]').forEach((btn) => {
+            btn.classList.toggle('is-active', btn.dataset.cardColor.toLowerCase() === curColor);
+        });
+
+        const fontBtn = document.getElementById('btn-card-font-label');
+        const fontObj = TEXT_FONTS.find((f) => f.key === curFont) || TEXT_FONTS[0];
+        if (fontBtn) {
+            fontBtn.textContent = fontObj.label;
+            fontBtn.style.fontFamily = fontObj.stack;
+        }
+        const fontMenu = document.getElementById('card-font-menu');
+        if (fontMenu) {
+            fontMenu.querySelectorAll('[data-card-font]').forEach((b) => {
+                b.classList.toggle('is-active', b.dataset.cardFont === fontObj.key);
+            });
+        }
+    }
+
+    function positionCardFormatToolbar() {
+        const card = getActiveTextCard();
+        if (!cardFormatToolbar || !card) {
+            hideCardFormatToolbar();
+            return;
+        }
+
+        const layout = measureTextCardLayout(card);
+        const tl = worldToScreen(layout.wx, layout.wy);
+        const br = worldToScreen(layout.wx + layout.width, layout.wy + layout.height);
+
+        cardFormatToolbar.classList.remove('hidden');
+        syncCardFormatToolbarUI(card);
+
+        const barW = cardFormatToolbar.offsetWidth || 390;
+        const barH = cardFormatToolbar.offsetHeight || 42;
+
+        let left = (tl.x + br.x) * 0.5 - barW * 0.5;
+        left = Math.max(12, Math.min(infW - barW - 12, left));
+        let top = tl.y - barH - 14;
+        if (top < 64) top = br.y + 14;
+        if (top + barH > infH - 14) top = Math.max(64, infH - barH - 14);
+
+        cardFormatToolbar.style.left = `${left}px`;
+        cardFormatToolbar.style.top = `${top}px`;
+    }
+
+    function hideCardFormatToolbar() {
+        if (cardFormatToolbar) cardFormatToolbar.classList.add('hidden');
+        const fontMenu = document.getElementById('card-font-menu');
+        if (fontMenu) fontMenu.classList.add('hidden');
+        if (selectedWikilinksEl) selectedWikilinksEl.classList.add('hidden');
+    }
+
+    function applyQuickInsertToActiveText(kind) {
+        const card = getActiveTextCard();
+        if (!card) return;
+        if (state.textSelection.editingId !== card.id) {
+            openInlineTextEditor(card);
+        }
+        const ta = inlineTextareaEl;
+        if (!ta) return;
+
+        const val = ta.value;
+        const selStart = ta.selectionStart ?? val.length;
+        const selEnd = ta.selectionEnd ?? val.length;
+
+        if (kind === 'wikilink') {
+            const selected = val.slice(selStart, selEnd);
+            const insertion = `[[${selected}]]`;
+            ta.value = val.slice(0, selStart) + insertion + val.slice(selEnd);
+            const cursorPos = selected ? selStart + insertion.length : selStart + 2;
+            ta.setSelectionRange(cursorPos, cursorPos);
+        } else {
+            const lineStart = val.lastIndexOf('\n', Math.max(0, selStart - 1)) + 1;
+            const lineRest = val.slice(lineStart);
+            if (kind === 'bullet') {
+                if (lineRest.startsWith('• ')) {
+                    ta.value = val.slice(0, lineStart) + lineRest.slice(2);
+                    const nextPos = Math.max(lineStart, selStart - 2);
+                    ta.setSelectionRange(nextPos, nextPos);
+                } else if (lineRest.startsWith('☐ ') || lineRest.startsWith('☑ ')) {
+                    ta.value = val.slice(0, lineStart) + '• ' + lineRest.slice(2);
+                    ta.setSelectionRange(selStart, selStart);
+                } else {
+                    ta.value = val.slice(0, lineStart) + '• ' + lineRest;
+                    ta.setSelectionRange(selStart + 2, selStart + 2);
+                }
+            } else if (kind === 'checklist') {
+                if (lineRest.startsWith('☐ ')) {
+                    ta.value = val.slice(0, lineStart) + '☑ ' + lineRest.slice(2);
+                    ta.setSelectionRange(selStart, selStart);
+                } else if (lineRest.startsWith('☑ ')) {
+                    ta.value = val.slice(0, lineStart) + lineRest.slice(2);
+                    const nextPos = Math.max(lineStart, selStart - 2);
+                    ta.setSelectionRange(nextPos, nextPos);
+                } else if (lineRest.startsWith('• ')) {
+                    ta.value = val.slice(0, lineStart) + '☐ ' + lineRest.slice(2);
+                    ta.setSelectionRange(selStart, selStart);
+                } else {
+                    ta.value = val.slice(0, lineStart) + '☐ ' + lineRest;
+                    ta.setSelectionRange(selStart + 2, selStart + 2);
+                }
+            }
+        }
+
+        card.text = ta.value;
+        autoSizeInlineTextarea();
+        renderSelectedTextWikiLinks(card);
+        ta.focus();
+        positionCardFormatToolbar();
+        if (onScheduleSave) onScheduleSave();
+    }
+
+    function addTextCard(customOpts = {}) {
+        const before = cloneCards(state.cards);
+        const newCard = {
+            id: 'c_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 4),
+            wx: customOpts.wx !== undefined ? customOpts.wx : state.cam.x - 130,
+            wy: customOpts.wy !== undefined ? customOpts.wy : state.cam.y - 24,
+            width: Math.max(MIN_TEXT_WIDTH, Math.min(MAX_TEXT_WIDTH, customOpts.width || 280)),
+            fontSize: customOpts.fontSize || 16,
+            fontFamily: customOpts.fontFamily || 'Plus Jakarta Sans',
+            textColor: customOpts.textColor || 'ink-auto',
+            text: customOpts.text || ''
+        };
+        state.cards.push(newCard);
+        if (customOpts.recordHistory !== false && newCard.text.trim()) {
+            pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
+        }
+        renderInfiniteBoard();
+        if (onScheduleSave) onScheduleSave();
+
+        if (customOpts.focusNew !== false) {
+            openInlineTextEditor(newCard);
+        }
+        return newCard;
+    }
+
+    function initCardFormatToolbarEvents() {
+        if (!cardFormatToolbar) return;
+
+        // Previene il blur del textarea quando si toccano i controlli di formattazione
+        cardFormatToolbar.addEventListener('pointerdown', (ev) => {
+            ev.stopPropagation();
+            ev.preventDefault();
+        });
+
+        const fontBtn = document.getElementById('btn-card-font');
+        const fontMenu = document.getElementById('card-font-menu');
+        if (fontMenu) {
+            fontMenu.addEventListener('pointerdown', (ev) => {
+                ev.stopPropagation();
+                ev.preventDefault();
+            });
+            fontMenu.querySelectorAll('[data-card-font]').forEach((opt) => {
+                opt.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
+                    const card = getActiveTextCard();
+                    if (!card) return;
+                    const nextFont = opt.dataset.cardFont || 'Plus Jakarta Sans';
+                    if ((card.fontFamily || 'Plus Jakarta Sans') !== nextFont) {
+                        const before = cloneCards(state.cards);
+                        card.fontFamily = nextFont;
+                        pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
+                        if (state.textSelection.editingId === card.id) syncInlineTextareaTransform();
+                        else renderInfiniteBoard();
+                        syncCardFormatToolbarUI(card);
+                        positionCardFormatToolbar();
+                        renderLiveOverlayNow();
+                        if (onScheduleSave) onScheduleSave();
+                    }
+                    fontMenu.classList.add('hidden');
+                });
+            });
+        }
+
+        if (fontBtn && fontMenu) {
+            fontBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                const isOpen = !fontMenu.classList.contains('hidden');
+                if (isOpen) {
+                    fontMenu.classList.add('hidden');
+                    return;
+                }
+                const barRect = cardFormatToolbar.getBoundingClientRect();
+                const wsRect = workspaceEl.getBoundingClientRect();
+                fontMenu.classList.remove('hidden');
+                const menuW = fontMenu.offsetWidth || 180;
+                const left = Math.max(12, Math.min(infW - menuW - 12, barRect.left - wsRect.left));
+                let top = (barRect.bottom - wsRect.top) + 6;
+                if (top + 190 > infH) top = Math.max(60, (barRect.top - wsRect.top) - 196);
+                fontMenu.style.left = `${left}px`;
+                fontMenu.style.top = `${top}px`;
+            });
+        }
+
+        cardFormatToolbar.querySelectorAll('[data-card-size]').forEach((btn) => {
+            btn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                const card = getActiveTextCard();
+                if (!card) return;
+                const nextSize = parseInt(btn.dataset.cardSize, 10) || 16;
+                if ((card.fontSize || 16) === nextSize) return;
+                const before = cloneCards(state.cards);
+                card.fontSize = nextSize;
+                pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
+                if (state.textSelection.editingId === card.id) syncInlineTextareaTransform();
+                else renderInfiniteBoard();
+                syncCardFormatToolbarUI(card);
+                positionCardFormatToolbar();
+                renderLiveOverlayNow();
+                if (onScheduleSave) onScheduleSave();
+            });
+        });
+
+        cardFormatToolbar.querySelectorAll('[data-card-color]').forEach((btn) => {
+            btn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                const card = getActiveTextCard();
+                if (!card) return;
+                const nextColor = btn.dataset.cardColor || 'ink-auto';
+                const before = cloneCards(state.cards);
+                card.textColor = nextColor;
+                pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
+                if (state.textSelection.editingId === card.id) syncInlineTextareaTransform();
+                else renderInfiniteBoard();
+                syncCardFormatToolbarUI(card);
+                if (onScheduleSave) onScheduleSave();
+            });
+        });
+
+        cardFormatToolbar.querySelectorAll('[data-card-insert]').forEach((btn) => {
+            btn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                applyQuickInsertToActiveText(btn.dataset.cardInsert);
+            });
+        });
+
+        const editBtn = cardFormatToolbar.querySelector('[data-card-action="edit"]');
+        if (editBtn) {
+            editBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                const card = getActiveTextCard();
+                if (card) openInlineTextEditor(card);
+            });
+        }
+
+        const delBtn = cardFormatToolbar.querySelector('[data-card-action="delete"]');
+        if (delBtn) {
+            delBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                const card = getActiveTextCard();
+                if (!card) return;
+                const before = cloneCards(state.cards);
+                state.cards = state.cards.filter((c) => c.id !== card.id);
+                state.textSelection.selectedId = null;
+                state.textSelection.editingId = null;
+                if (inlineTextareaEl) inlineTextareaEl.classList.add('hidden');
+                hideCardFormatToolbar();
+                pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
+                renderInfiniteBoard();
+                renderLiveOverlayNow();
+                if (onScheduleSave) onScheduleSave();
+            });
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -309,6 +916,7 @@ export function createBoardController({
         if (state.undoStack.length === 0) return false;
         const cmd = state.undoStack.pop();
         clearLassoSelection(false);
+        clearTextSelection();
 
         switch (cmd.type) {
             case 'add_stroke': {
@@ -350,8 +958,6 @@ export function createBoardController({
             }
             case 'cards_change': {
                 state.cards = cloneCards(cmd.before);
-                hideCardFormatToolbar();
-                rebuildSpatialCardsDOM();
                 break;
             }
             case 'ocr_replace': {
@@ -361,8 +967,6 @@ export function createBoardController({
                     state.strokes.splice(insertAt, 0, item.stroke);
                 }
                 state.cards = cloneCards(cmd.beforeCards);
-                hideCardFormatToolbar();
-                rebuildSpatialCardsDOM();
                 break;
             }
             case 'images_change': {
@@ -383,6 +987,7 @@ export function createBoardController({
         if (state.redoStack.length === 0) return false;
         const cmd = state.redoStack.pop();
         clearLassoSelection(false);
+        clearTextSelection();
 
         switch (cmd.type) {
             case 'add_stroke': {
@@ -423,8 +1028,6 @@ export function createBoardController({
             }
             case 'cards_change': {
                 state.cards = cloneCards(cmd.after);
-                hideCardFormatToolbar();
-                rebuildSpatialCardsDOM();
                 break;
             }
             case 'ocr_replace': {
@@ -435,8 +1038,6 @@ export function createBoardController({
                     else if (item.index < state.strokes.length) state.strokes.splice(item.index, 1);
                 }
                 state.cards = cloneCards(cmd.afterCards);
-                hideCardFormatToolbar();
-                rebuildSpatialCardsDOM();
                 break;
             }
             case 'images_change': {
@@ -454,103 +1055,95 @@ export function createBoardController({
     }
 
     // ------------------------------------------------------------------------
-    // RENDERING LIVE INCREMENTALE DECOUPLED (rAF) & CANVAS STATICO
+    // PIPELINE LIVE O(1) IDENTICA AL TRATTO FINALE (PENNA) & PASSAGGIO UNICO (EVIDENZIATORE)
     // ------------------------------------------------------------------------
-    function resetBakedLiveBuffer() {
-        liveBakedUpToIdx = 0;
-        if (infW > 0 && infH > 0) {
-            bakedLiveCtx.clearRect(0, 0, infW, infH);
-        }
-    }
-
     function clearLiveCanvas() {
         if (liveRafId !== null) {
             cancelAnimationFrame(liveRafId);
             liveRafId = null;
         }
-        pendingPredictedPoints = null;
+        liveStrokeRenderedIdx = 0;
         liveCtx.clearRect(0, 0, infW, infH);
     }
 
-    function renderActiveStrokeIncremental(predictedPoints) {
+    function appendFastLiveStrokeSegments() {
         const stroke = state.activeStroke;
         if (!stroke || !stroke.points || stroke.points.length === 0) return;
 
         const pts = stroke.points;
-        const canIncrementalBake = !stroke.isHighlighter && !stroke.isSnapped && pts.length > LONG_STROKE_THRESHOLD;
 
-        if (!canIncrementalBake) {
-            if (liveBakedUpToIdx > 0) resetBakedLiveBuffer();
-            renderStrokeToContext(
-                liveCtx,
-                stroke,
-                worldToScreen,
-                state.cam.zoom,
-                state.paperTheme,
-                { predictedPoints, useCache: false }
-            );
+        // Evidenziatore o forma raddrizzata: singolo ctx.stroke() pulito (nessun accumulo di opacità)
+        if (stroke.isHighlighter || stroke.isSnapped) {
+            liveCtx.clearRect(0, 0, infW, infH);
+            renderStrokeToContext(liveCtx, stroke, worldToScreen, state.cam.zoom, state.paperTheme);
+            liveStrokeRenderedIdx = pts.length;
             return;
         }
 
-        // Consolidamento incrementale per tratti lunghi (> 90 punti):
-        // calcola e fissa i segmenti stabili sul buffer offscreen una sola volta
+        // Penna: append O(1) dei soli nuovi segmenti curvi quadratici (identici al pixel al tratto finale)
+        if (pts.length <= liveStrokeRenderedIdx) return;
+
         const color = resolveInkColor(stroke.color, state.paperTheme, false);
-        const targetBakeEnd = pts.length - LONG_STROKE_TAIL_WINDOW;
+        liveCtx.save();
+        liveCtx.lineCap = 'round';
+        liveCtx.lineJoin = 'round';
+        liveCtx.strokeStyle = color;
+        liveCtx.globalAlpha = 1.0;
+        liveCtx.lineWidth = (stroke.size || 2.0) * state.cam.zoom;
 
-        if (targetBakeEnd - liveBakedUpToIdx >= 24) {
-            const sliceStart = Math.max(0, liveBakedUpToIdx - 3);
-            const sliceEnd = targetBakeEnd + 2;
-            const chunkPts = pts.slice(sliceStart, sliceEnd);
-            const chunkPoly = buildStrokePolygon(chunkPts, {
-                size: stroke.size || 2.0,
-                scale: state.cam.zoom,
-                isHighlighter: false,
-                thinning: DEFAULT_PEN_THINNING,
-                velocityInfluence: DEFAULT_VELOCITY_INFLUENCE,
-                taperStart: liveBakedUpToIdx === 0,
-                taperEnd: false
-            });
-            fillPolygonOnContext(bakedLiveCtx, chunkPoly, worldToScreen, color, 1.0, false);
-            liveBakedUpToIdx = targetBakeEnd;
+        liveCtx.beginPath();
+        if (pts.length === 1) {
+            const p0 = worldToScreen(pts[0].x, pts[0].y);
+            liveCtx.moveTo(p0.x, p0.y);
+            liveCtx.lineTo(p0.x + 0.05, p0.y + 0.05);
+        } else {
+            const startIdx = Math.max(1, liveStrokeRenderedIdx);
+            for (let i = startIdx; i < pts.length; i++) {
+                if (i === 1) {
+                    const p0 = worldToScreen(pts[0].x, pts[0].y);
+                    const p1 = worldToScreen(pts[1].x, pts[1].y);
+                    liveCtx.moveTo(p0.x, p0.y);
+                    liveCtx.lineTo((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+                } else {
+                    const pPrev2 = worldToScreen(pts[i - 2].x, pts[i - 2].y);
+                    const pPrev1 = worldToScreen(pts[i - 1].x, pts[i - 1].y);
+                    const pCurr = worldToScreen(pts[i].x, pts[i].y);
+                    liveCtx.moveTo((pPrev2.x + pPrev1.x) * 0.5, (pPrev2.y + pPrev1.y) * 0.5);
+                    liveCtx.quadraticCurveTo(
+                        pPrev1.x,
+                        pPrev1.y,
+                        (pPrev1.x + pCurr.x) * 0.5,
+                        (pPrev1.y + pCurr.y) * 0.5
+                    );
+                }
+            }
         }
-
-        // 1. Copia istantanea GPU O(1) dei segmenti consolidati
-        if (liveBakedUpToIdx > 0) {
-            liveCtx.save();
-            liveCtx.setTransform(1, 0, 0, 1, 0, 0);
-            liveCtx.drawImage(bakedLiveCanvas, 0, 0);
-            liveCtx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
-            liveCtx.restore();
-        }
-
-        // 2. Ricalcolo poligonale SOLO sulla finestra attiva finale (+ punti predetti)
-        const tailStart = Math.max(0, liveBakedUpToIdx - 3);
-        const tailPts = predictedPoints && predictedPoints.length > 0
-            ? pts.slice(tailStart).concat(predictedPoints)
-            : pts.slice(tailStart);
-
-        const tailPoly = buildStrokePolygon(tailPts, {
-            size: stroke.size || 2.0,
-            scale: state.cam.zoom,
-            isHighlighter: false,
-            thinning: DEFAULT_PEN_THINNING,
-            velocityInfluence: DEFAULT_VELOCITY_INFLUENCE,
-            taperStart: liveBakedUpToIdx === 0,
-            taperEnd: true
-        });
-        fillPolygonOnContext(liveCtx, tailPoly, worldToScreen, color, 1.0, false);
+        liveCtx.stroke();
+        liveCtx.restore();
+        liveStrokeRenderedIdx = pts.length;
     }
 
-    function renderLiveOverlayNow(predictedPoints = null) {
+    function scheduleFastLiveStroke() {
+        if (liveRafId !== null) return;
+        liveRafId = requestAnimationFrame(() => {
+            liveRafId = null;
+            appendFastLiveStrokeSegments();
+        });
+    }
+
+    function renderLiveOverlayNow() {
         liveCtx.clearRect(0, 0, infW, infH);
+        liveStrokeRenderedIdx = 0;
 
         if (state.activeStroke) {
-            renderActiveStrokeIncremental(predictedPoints);
+            appendFastLiveStrokeSegments();
         }
+
+        const paperCfg = PAPER_THEMES[state.paperTheme] || PAPER_THEMES.obsidian;
+        const accentStroke = paperCfg.isLight ? '#0284c7' : '#7dd3fc';
 
         // Anello gomma
         if (state.eraserCursorScreen && (state.tool === 'eraser' || state.tempEraserActive)) {
-            const paperCfg = PAPER_THEMES[state.paperTheme] || PAPER_THEMES.obsidian;
             liveCtx.save();
             liveCtx.strokeStyle = paperCfg.isLight ? 'rgba(15, 23, 42, 0.55)' : 'rgba(248, 250, 252, 0.72)';
             liveCtx.fillStyle = paperCfg.isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.08)';
@@ -562,11 +1155,44 @@ export function createBoardController({
             liveCtx.restore();
         }
 
+        // Selezione Testo Libero (riquadro minimale + maniglia larghezza laterale destra)
+        if (state.textSelection.selectedId && state.textSelection.editingId !== state.textSelection.selectedId) {
+            const card = state.cards.find((c) => c.id === state.textSelection.selectedId);
+            if (card) {
+                const layout = measureTextCardLayout(card);
+                const tl = worldToScreen(layout.wx, layout.wy);
+                const br = worldToScreen(layout.wx + layout.width, layout.wy + layout.height);
+                const pad = 6;
+                const bx = tl.x - pad;
+                const by = tl.y - pad;
+                const bw = (br.x - tl.x) + pad * 2;
+                const bh = (br.y - tl.y) + pad * 2;
+
+                liveCtx.save();
+                liveCtx.strokeStyle = accentStroke;
+                liveCtx.lineWidth = 1.4;
+                liveCtx.setLineDash([5, 4]);
+                liveCtx.strokeRect(bx, by, bw, bh);
+                liveCtx.setLineDash([]);
+
+                // Maniglia laterale destra per ridimensionare la colonna di testo
+                const hx = bx + bw;
+                const hy = by + bh * 0.5;
+                liveCtx.fillStyle = '#ffffff';
+                liveCtx.strokeStyle = accentStroke;
+                liveCtx.lineWidth = 2;
+                liveCtx.beginPath();
+                liveCtx.arc(hx, hy, 6.5, 0, Math.PI * 2);
+                liveCtx.fill();
+                liveCtx.stroke();
+                liveCtx.restore();
+            }
+        }
+
         // Tracciato Lazo live
         if (state.lasso.drawing && state.lasso.path.length > 1) {
             const appState = getAppState();
             const [r1, g1, b1] = appState.palette.rgb1;
-            const paperCfg = PAPER_THEMES[state.paperTheme] || PAPER_THEMES.obsidian;
             liveCtx.save();
             liveCtx.strokeStyle = paperCfg.isLight ? '#0284c7' : `rgba(${r1}, ${g1}, ${b1}, 0.95)`;
             liveCtx.fillStyle = paperCfg.isLight ? 'rgba(2, 132, 199, 0.09)' : `rgba(${r1}, ${g1}, ${b1}, 0.11)`;
@@ -592,11 +1218,9 @@ export function createBoardController({
             const br = worldToScreen(maxX, maxY);
             const bw = br.x - tl.x;
             const bh = br.y - tl.y;
-            const paperCfg = PAPER_THEMES[state.paperTheme] || PAPER_THEMES.obsidian;
-            const strokeCol = paperCfg.isLight ? '#0284c7' : '#7dd3fc';
 
             liveCtx.save();
-            liveCtx.strokeStyle = strokeCol;
+            liveCtx.strokeStyle = accentStroke;
             liveCtx.fillStyle = paperCfg.isLight ? 'rgba(2, 132, 199, 0.06)' : 'rgba(125, 211, 252, 0.08)';
             liveCtx.lineWidth = 1.5;
             liveCtx.setLineDash([5, 4]);
@@ -612,7 +1236,7 @@ export function createBoardController({
             ];
             for (const c of corners) {
                 liveCtx.fillStyle = '#ffffff';
-                liveCtx.strokeStyle = strokeCol;
+                liveCtx.strokeStyle = accentStroke;
                 liveCtx.lineWidth = 2;
                 liveCtx.beginPath();
                 liveCtx.arc(c.x, c.y, 6, 0, Math.PI * 2);
@@ -624,14 +1248,11 @@ export function createBoardController({
         }
     }
 
-    function scheduleLiveRender(predictedPoints = null) {
-        pendingPredictedPoints = predictedPoints;
+    function scheduleLiveOverlayRender() {
         if (liveRafId !== null) return;
         liveRafId = requestAnimationFrame(() => {
             liveRafId = null;
-            const pred = pendingPredictedPoints;
-            pendingPredictedPoints = null;
-            renderLiveOverlayNow(pred);
+            renderLiveOverlayNow();
         });
     }
 
@@ -644,7 +1265,7 @@ export function createBoardController({
         const paperCfg = PAPER_THEMES[state.paperTheme] || PAPER_THEMES.obsidian;
         const appState = getAppState();
 
-        // Griglia proporzionale continua (fino al 1000%)
+        // 1. Griglia proporzionale continua (fino al 1000%)
         if (state.gridStyle !== 'none') {
             let worldStep = 34;
             while (worldStep * state.cam.zoom < 16) worldStep *= 2;
@@ -684,7 +1305,7 @@ export function createBoardController({
             infCtx.restore();
         }
 
-        // Tratti salvati (culling spaziale AABB)
+        // 2. Tratti salvati (poligoni calligrafici in cache)
         const pad = 64 / state.cam.zoom;
         const selectedSet = state.lasso.selectedIndices.length > 0 ? new Set(state.lasso.selectedIndices) : null;
 
@@ -709,10 +1330,21 @@ export function createBoardController({
             );
         }
 
-        updateSpatialImagesTransform();
-        updateSpatialCardsTransform();
+        // 3. Testo libero direttamente su canvas (zero riquadri/box)
+        renderFreeTextsOnCanvas();
 
-        if (state.lasso.selectedIndices.length > 0 || state.activeStroke) {
+        // 4. Sincronizza immagini, eventuale editor trasparente attivo e overlay
+        updateSpatialImagesTransform();
+        if (state.textSelection.editingId) {
+            syncInlineTextareaTransform();
+            positionCardFormatToolbar();
+            renderSelectedTextWikiLinks(getActiveTextCard());
+        } else if (state.textSelection.selectedId) {
+            positionCardFormatToolbar();
+            renderSelectedTextWikiLinks(getActiveTextCard());
+        }
+
+        if (state.lasso.selectedIndices.length > 0 || state.textSelection.selectedId || state.activeStroke) {
             renderLiveOverlayNow();
         }
 
@@ -727,34 +1359,28 @@ export function createBoardController({
         if (rect.width <= 0 || rect.height <= 0) return;
         infW = rect.width;
         infH = rect.height;
-        currentDpr = Math.min(window.devicePixelRatio || 1, 2);
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
-        const pixW = Math.floor(infW * currentDpr);
-        const pixH = Math.floor(infH * currentDpr);
+        const pixW = Math.floor(infW * dpr);
+        const pixH = Math.floor(infH * dpr);
 
         infCanvas.width = pixW;
         infCanvas.height = pixH;
-        infCtx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
+        infCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
         liveCanvas.width = pixW;
         liveCanvas.height = pixH;
-        liveCtx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
-
-        bakedLiveCanvas.width = pixW;
-        bakedLiveCanvas.height = pixH;
-        bakedLiveCtx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
-        liveBakedUpToIdx = 0;
+        liveCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
         renderInfiniteBoard();
     }
 
     // ------------------------------------------------------------------------
-    // GOMMA
+    // GOMMA & SBLOCCO IMMAGINI
     // ------------------------------------------------------------------------
     function eraseAtWorldPoint(wp) {
         const radius = 16 / state.cam.zoom;
         let removedAny = false;
-
         for (let i = state.strokes.length - 1; i >= 0; i--) {
             const s = state.strokes[i];
             if (strokeIntersectsCircle(s, wp.x, wp.y, radius)) {
@@ -768,18 +1394,12 @@ export function createBoardController({
 
     function flushEraserSession() {
         if (state.eraserSessionRemoved.length > 0) {
-            pushHistory({
-                type: 'erase_strokes',
-                entries: state.eraserSessionRemoved
-            });
+            pushHistory({ type: 'erase_strokes', entries: state.eraserSessionRemoved });
             state.eraserSessionRemoved = [];
             if (onScheduleSave) onScheduleSave();
         }
     }
 
-    // ------------------------------------------------------------------------
-    // SBLOCCO DIRETTO IMMAGINI BLOCCATE (DOPPIO TAP / PRESSIONE PROLUNGATA 420ms)
-    // ------------------------------------------------------------------------
     function findImageAtWorldPoint(wx, wy) {
         for (let i = state.images.length - 1; i >= 0; i--) {
             const img = state.images[i];
@@ -790,8 +1410,7 @@ export function createBoardController({
         return null;
     }
 
-    function canDirectUnlockImage(e) {
-        if (state.imageEditMode || state.images.length === 0) return false;
+    function canDirectInteractWithObjects(e) {
         if (state.tool === 'pan' || state.tool === 'lasso') return true;
         if (e.pointerType === 'touch' && state.inputMode === 'pen-only') return true;
         return false;
@@ -804,7 +1423,7 @@ export function createBoardController({
     }
 
     // ------------------------------------------------------------------------
-    // STRUMENTO LAZO (SELEZIONE, SPOSTA, RIDIMENSIONA, RICOLORA, ELIMINA)
+    // STRUMENTO LAZO & OCR
     // ------------------------------------------------------------------------
     function computeLassoBbox() {
         if (state.lasso.selectedIndices.length === 0) {
@@ -833,7 +1452,7 @@ export function createBoardController({
     function positionLassoActionBar(tl, br) {
         if (!lassoActionBar) return;
         lassoActionBar.classList.remove('hidden');
-        const barW = lassoActionBar.offsetWidth || 240;
+        const barW = lassoActionBar.offsetWidth || 300;
         const barH = lassoActionBar.offsetHeight || 40;
         let left = (tl.x + br.x) * 0.5 - barW * 0.5;
         left = Math.max(12, Math.min(infW - barW - 12, left));
@@ -979,8 +1598,213 @@ export function createBoardController({
         }
     }
 
+    function closeOcrPreviewModal() {
+        ocrPendingContext = null;
+        if (ocrPreviewModal) ocrPreviewModal.classList.add('hidden');
+    }
+
+    function openOcrPreviewModal(recognizedText, confidence, context) {
+        if (!ocrPreviewModal) return;
+        ocrPendingContext = context;
+        ocrSelectedFontSize = 16;
+        ocrSelectedFontFamily = 'Plus Jakarta Sans';
+
+        const ta = document.getElementById('ocr-preview-textarea');
+        const confEl = document.getElementById('ocr-confidence-badge');
+        if (ta) {
+            ta.value = recognizedText || '';
+            ta.style.fontSize = `${ocrSelectedFontSize}px`;
+            ta.style.fontFamily = getTextFontStack(ocrSelectedFontFamily);
+        }
+        if (confEl) {
+            confEl.textContent = recognizedText
+                ? `AFFIDABILITÀ ${Math.max(1, confidence)}%`
+                : 'NESSUN TESTO RILEVATO';
+        }
+        ocrPreviewModal.querySelectorAll('.ocr-size-btn').forEach((b) => {
+            b.classList.toggle('is-active', parseInt(b.dataset.ocrSize, 10) === ocrSelectedFontSize);
+        });
+        ocrPreviewModal.querySelectorAll('.ocr-font-btn').forEach((b) => {
+            b.classList.toggle('is-active', b.dataset.ocrFont === ocrSelectedFontFamily);
+        });
+        ocrPreviewModal.classList.remove('hidden');
+        if (ta) {
+            setTimeout(() => {
+                ta.focus();
+                ta.setSelectionRange(ta.value.length, ta.value.length);
+            }, 30);
+        }
+    }
+
+    async function startLassoOcrConversion() {
+        if (ocrBusy || state.lasso.selectedIndices.length === 0 || !state.lasso.bbox) return;
+        ocrBusy = true;
+
+        const ocrBtn = lassoActionBar ? lassoActionBar.querySelector('[data-lasso-action="ocr"]') : null;
+        if (ocrBtn) {
+            ocrBtn.disabled = true;
+            ocrBtn.classList.add('is-active');
+        }
+
+        const selectedIndices = [...state.lasso.selectedIndices];
+        const selectedStrokes = selectedIndices.map((i) => state.strokes[i]).filter(Boolean);
+        const bboxCopy = { ...state.lasso.bbox };
+
+        if (onToast) onToast('Lettura scrittura...');
+
+        try {
+            const { text, confidence } = await recognizeHandwriting(selectedStrokes, (m) => {
+                if (m.status === 'loading tesseract core' || m.status === 'loading language traineddata') {
+                    if (onToast) onToast('Inizializzazione motore OCR locale...');
+                }
+            });
+
+            openOcrPreviewModal(text, confidence, { selectedIndices, bbox: bboxCopy });
+        } catch (err) {
+            console.error(err);
+            if (onToast) onToast('Motore OCR non disponibile offline al primo avvio');
+        } finally {
+            ocrBusy = false;
+            if (ocrBtn) {
+                ocrBtn.disabled = false;
+                ocrBtn.classList.remove('is-active');
+            }
+        }
+    }
+
+    function initOcrModalEvents() {
+        if (!ocrPreviewModal) return;
+        const ta = document.getElementById('ocr-preview-textarea');
+        const closeBtn = document.getElementById('btn-close-ocr-modal');
+        const replaceBtn = document.getElementById('btn-ocr-replace');
+        const keepBtn = document.getElementById('btn-ocr-keep');
+        const copyBtn = document.getElementById('btn-ocr-copy');
+
+        if (closeBtn) closeBtn.addEventListener('click', closeOcrPreviewModal);
+        ocrPreviewModal.addEventListener('click', (ev) => {
+            if (ev.target === ocrPreviewModal) closeOcrPreviewModal();
+        });
+
+        ocrPreviewModal.querySelectorAll('.ocr-size-btn').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                ocrSelectedFontSize = parseInt(btn.dataset.ocrSize, 10) || 16;
+                ocrPreviewModal.querySelectorAll('.ocr-size-btn').forEach((b) => {
+                    b.classList.toggle('is-active', b === btn);
+                });
+                if (ta) ta.style.fontSize = `${ocrSelectedFontSize}px`;
+            });
+        });
+
+        ocrPreviewModal.querySelectorAll('.ocr-font-btn').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                ocrSelectedFontFamily = btn.dataset.ocrFont || 'Plus Jakarta Sans';
+                ocrPreviewModal.querySelectorAll('.ocr-font-btn').forEach((b) => {
+                    b.classList.toggle('is-active', b === btn);
+                });
+                if (ta) ta.style.fontFamily = getTextFontStack(ocrSelectedFontFamily);
+            });
+        });
+
+        // 1. Sostituisci tratti -> testo libero diretto su canvas (zero riquadro, singolo Undo/Redo)
+        if (replaceBtn) {
+            replaceBtn.addEventListener('click', () => {
+                if (!ocrPendingContext) return;
+                const finalText = (ta ? ta.value : '').trim();
+                if (!finalText) {
+                    if (onToast) onToast('Inserisci o correggi il testo prima di confermare');
+                    return;
+                }
+                const { selectedIndices, bbox } = ocrPendingContext;
+                const beforeCards = cloneCards(state.cards);
+                const sortedDesc = [...selectedIndices].sort((a, b) => b - a);
+                const deletedEntries = [];
+                for (const idx of sortedDesc) {
+                    if (state.strokes[idx]) {
+                        deletedEntries.push({ index: idx, stroke: state.strokes[idx] });
+                        state.strokes.splice(idx, 1);
+                    }
+                }
+
+                const textW = Math.max(220, Math.min(540, Math.round((bbox.maxX - bbox.minX) + 40)));
+                addTextCard({
+                    wx: bbox.minX,
+                    wy: bbox.minY,
+                    width: textW,
+                    fontSize: ocrSelectedFontSize,
+                    fontFamily: ocrSelectedFontFamily,
+                    textColor: 'ink-auto',
+                    text: finalText,
+                    recordHistory: false,
+                    focusNew: false
+                });
+
+                pushHistory({
+                    type: 'ocr_replace',
+                    deletedEntries,
+                    beforeCards,
+                    afterCards: cloneCards(state.cards)
+                });
+
+                closeOcrPreviewModal();
+                clearLassoSelection(true);
+                if (onScheduleSave) onScheduleSave();
+                if (onToast) onToast('Tratti convertiti in testo libero');
+            });
+        }
+
+        // 2. Mantieni entrambi -> testo libero subito sotto i tratti
+        if (keepBtn) {
+            keepBtn.addEventListener('click', () => {
+                if (!ocrPendingContext) return;
+                const finalText = (ta ? ta.value : '').trim();
+                if (!finalText) {
+                    if (onToast) onToast('Inserisci o correggi il testo prima di confermare');
+                    return;
+                }
+                const { bbox } = ocrPendingContext;
+                const textW = Math.max(220, Math.min(540, Math.round((bbox.maxX - bbox.minX) + 40)));
+                addTextCard({
+                    wx: bbox.minX,
+                    wy: bbox.maxY + 14 / state.cam.zoom,
+                    width: textW,
+                    fontSize: ocrSelectedFontSize,
+                    fontFamily: ocrSelectedFontFamily,
+                    textColor: 'ink-auto',
+                    text: finalText,
+                    recordHistory: true,
+                    focusNew: false
+                });
+                closeOcrPreviewModal();
+                clearLassoSelection(true);
+                if (onToast) onToast('Testo aggiunto sotto i tratti');
+            });
+        }
+
+        // 3. Copia negli appunti
+        if (copyBtn) {
+            copyBtn.addEventListener('click', async () => {
+                const textToCopy = (ta ? ta.value : '').trim();
+                if (!textToCopy) {
+                    if (onToast) onToast('Nessun testo da copiare');
+                    return;
+                }
+                try {
+                    if (navigator.clipboard && navigator.clipboard.writeText) {
+                        await navigator.clipboard.writeText(textToCopy);
+                    } else if (ta) {
+                        ta.select();
+                        document.execCommand('copy');
+                    }
+                    if (onToast) onToast('Testo copiato negli appunti');
+                } catch {
+                    if (onToast) onToast('Impossibile accedere agli appunti');
+                }
+            });
+        }
+    }
+
     // ------------------------------------------------------------------------
-    // GESTI MULTI-DITO & POINTER EVENTS CANVAS (ATTACCO A LATENZA ZERO)
+    // POINTER EVENTS CANVAS (SCRITTURA ANTI-DROP + TESTO DIRETTO SU CANVAS)
     // ------------------------------------------------------------------------
     function countActiveTouchPointers() {
         let count = 0;
@@ -1004,16 +1828,16 @@ export function createBoardController({
     }
 
     infCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
-    // Sblocco immediato dello stream touch su Chrome Android (elimina touch-slop / buffering compositor)
     infCanvas.addEventListener('touchstart', (e) => { e.preventDefault(); }, { passive: false });
     infCanvas.addEventListener('touchmove', (e) => { e.preventDefault(); }, { passive: false });
 
     infCanvas.addEventListener('pointerdown', (e) => {
         if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
+        if (e.pointerType === 'touch' && state.activePenPointerId !== null) return;
 
-        // Palm rejection prioritario: ignora tocchi del palmo se un pennino è attivo
-        if (e.pointerType === 'touch' && state.activePenPointerId !== null) {
-            return;
+        // Se si stava modificando un testo inline, chiude e consolida sul canvas
+        if (state.textSelection.editingId) {
+            commitInlineTextEdit();
         }
 
         infCanvas.setPointerCapture(e.pointerId);
@@ -1023,7 +1847,7 @@ export function createBoardController({
 
         state.pointers.set(e.pointerId, { x: sx, y: sy, type: e.pointerType });
 
-        // Tracciamento gesti multi-dito touch
+        // Gesti multi-dito touch
         if (e.pointerType === 'touch') {
             const touchCount = countActiveTouchPointers();
             if (touchCount === 1) {
@@ -1036,16 +1860,18 @@ export function createBoardController({
                 state.touchGesture.startPos.set(e.pointerId, { x: sx, y: sy });
             }
 
-            // Se arriva un secondo dito entro 80ms dall'attacco: annulla silenziosamente il micro-tratto embrionale
             if (touchCount >= 2) {
                 clearTimeout(state.snapTimer);
                 cancelImageLongPress();
+                state.textSelection.dragMode = null;
+                state.textSelection.dragPointerId = null;
+
                 if (state.activeStroke && state.activePenPointerId === null) {
                     const age = performance.now() - state.activeStrokeStartTime;
                     if (age <= 80 || state.activeStroke.points.length <= 4) {
+                        // Micro-tratto embrionale prima di pinch-zoom -> annulla silenziosamente
                         state.activeStroke = null;
                         state.activeStrokePointerId = null;
-                        resetBakedLiveBuffer();
                         clearLiveCanvas();
                     } else {
                         commitActiveStroke();
@@ -1064,30 +1890,90 @@ export function createBoardController({
 
         const wp = screenToWorld(sx, sy);
 
-        // Sblocco diretto immagine bloccata (pressione prolungata 420ms o doppio tap)
-        if (canDirectUnlockImage(e) && state.pointers.size === 1) {
-            const hitImg = findImageAtWorldPoint(wp.x, wp.y);
-            if (hitImg) {
-                state.imgUnlock.pointerId = e.pointerId;
-                state.imgUnlock.imgId = hitImg.id;
-                state.imgUnlock.startX = sx;
-                state.imgUnlock.startY = sy;
-                state.imgUnlock.moved = false;
-                clearTimeout(state.imgUnlock.timer);
-                state.imgUnlock.timer = setTimeout(() => {
-                    if (state.imgUnlock.pointerId === e.pointerId && !state.imgUnlock.moved && !state.imageEditMode) {
-                        state.singleTouchPanId = null;
-                        state.lastPanCenter = null;
-                        state.lasso.drawing = false;
-                        state.lasso.path = [];
-                        clearLiveCanvas();
-                        toggleImageEditMode(true);
-                    }
-                }, IMAGE_LONG_PRESS_MS);
+        // Interazione diretta con testo libero selezionato (sposta / ridimensiona larghezza)
+        if (state.textSelection.selectedId && state.pointers.size === 1) {
+            const textHit = hitTestSelectedTextHandle(sx, sy);
+            if (textHit) {
+                const selCard = state.cards.find((c) => c.id === state.textSelection.selectedId);
+                if (selCard) {
+                    state.textSelection.dragMode = textHit;
+                    state.textSelection.dragPointerId = e.pointerId;
+                    state.textSelection.startX = sx;
+                    state.textSelection.startY = sy;
+                    state.textSelection.startWx = selCard.wx;
+                    state.textSelection.startWy = selCard.wy;
+                    state.textSelection.startW = selCard.width || 260;
+                    state.textSelection.moved = false;
+                    state.textSelection.beforeDragSnapshot = cloneCards(state.cards);
+                    return;
+                }
             }
         }
 
-        // Modalità SOLO PENNA: un dito esegue solo pan (oltre a sblocco diretto immagini sopra)
+        // Selezione / doppio tap su testo libero (in Pan, Lazo o 1 dito in Solo Penna)
+        if (canDirectInteractWithObjects(e) && state.pointers.size === 1) {
+            const hitText = findTextAtWorldPoint(wp.x, wp.y);
+            if (hitText) {
+                const now = performance.now();
+                const isDoubleTap =
+                    state.textSelection.lastTapId === hitText.id &&
+                    (now - state.textSelection.lastTapTime) < 380 &&
+                    Math.hypot(sx - state.textSelection.lastTapX, sy - state.textSelection.lastTapY) < 24;
+
+                if (isDoubleTap) {
+                    state.textSelection.lastTapId = null;
+                    openInlineTextEditor(hitText);
+                    return;
+                }
+
+                state.textSelection.lastTapId = hitText.id;
+                state.textSelection.lastTapTime = now;
+                state.textSelection.lastTapX = sx;
+                state.textSelection.lastTapY = sy;
+
+                selectTextCard(hitText);
+                // Consente subito il trascinamento diretto del testo appena toccato
+                state.textSelection.dragMode = 'move';
+                state.textSelection.dragPointerId = e.pointerId;
+                state.textSelection.startX = sx;
+                state.textSelection.startY = sy;
+                state.textSelection.startWx = hitText.wx;
+                state.textSelection.startWy = hitText.wy;
+                state.textSelection.startW = hitText.width || 260;
+                state.textSelection.moved = false;
+                state.textSelection.beforeDragSnapshot = cloneCards(state.cards);
+                return;
+            } else if (state.textSelection.selectedId) {
+                clearTextSelection();
+            }
+
+            // Sblocco diretto immagine bloccata (pressione prolungata 420ms / doppio tap)
+            if (!state.imageEditMode && state.images.length > 0) {
+                const hitImg = findImageAtWorldPoint(wp.x, wp.y);
+                if (hitImg) {
+                    state.imgUnlock.pointerId = e.pointerId;
+                    state.imgUnlock.imgId = hitImg.id;
+                    state.imgUnlock.startX = sx;
+                    state.imgUnlock.startY = sy;
+                    state.imgUnlock.moved = false;
+                    clearTimeout(state.imgUnlock.timer);
+                    state.imgUnlock.timer = setTimeout(() => {
+                        if (state.imgUnlock.pointerId === e.pointerId && !state.imgUnlock.moved && !state.imageEditMode) {
+                            state.singleTouchPanId = null;
+                            state.lastPanCenter = null;
+                            state.lasso.drawing = false;
+                            state.lasso.path = [];
+                            clearLiveCanvas();
+                            toggleImageEditMode(true);
+                        }
+                    }, IMAGE_LONG_PRESS_MS);
+                }
+            }
+        } else if (state.textSelection.selectedId) {
+            clearTextSelection();
+        }
+
+        // Modalità SOLO PENNA: un dito fa pan
         if (e.pointerType === 'touch' && state.inputMode === 'pen-only') {
             state.singleTouchPanId = e.pointerId;
             state.lastPanCenter = { x: sx, y: sy };
@@ -1099,13 +1985,11 @@ export function createBoardController({
             state.singleTouchPanId = null;
         }
 
-        // Pan con click centrale mouse o strumento Pan
         if ((e.pointerType === 'mouse' && e.button === 1) || state.tool === 'pan') {
             state.lastPanCenter = { x: sx, y: sy };
             return;
         }
 
-        // Gomma temporanea con tasto laterale / estremità gomma pennino
         if (isStylusEraserEvent(e)) {
             state.tempEraserActive = true;
             state.eraserSessionRemoved = [];
@@ -1143,14 +2027,7 @@ export function createBoardController({
             return;
         }
 
-        // ATTACCO A LATENZA ZERO: disegna subito il punto iniziale su liveCanvas
-        filter2D.reset();
-        resetBakedLiveBuffer();
-        const now = e.timeStamp || performance.now();
-        const filteredScreen = filter2D.filter(sx, sy, now);
-        const startWp = screenToWorld(filteredScreen.x, filteredScreen.y);
-        const pressure = e.pointerType === 'pen' ? (e.pressure || 0.5) : 0.5;
-
+        // ATTACCO A LATENZA ZERO (input grezzo 1:1 diretto su pointerdown, zero filtri)
         state.snappedCurrent = false;
         state.activeStrokePointerId = e.pointerId;
         state.activeStrokeStartTime = performance.now();
@@ -1159,10 +2036,10 @@ export function createBoardController({
             size: state.size,
             isHighlighter: state.tool === 'highlighter',
             isSnapped: false,
-            points: [{ x: startWp.x, y: startWp.y, p: pressure, t: now }]
+            points: [{ x: wp.x, y: wp.y }]
         };
-        // Rendering sincrono immediato al primo pointerdown (0ms delay)
-        renderLiveOverlayNow(null);
+        clearLiveCanvas();
+        appendFastLiveStrokeSegments();
     });
 
     infCanvas.addEventListener('pointermove', (e) => {
@@ -1170,7 +2047,7 @@ export function createBoardController({
             if ((state.tool === 'eraser' || isStylusEraserEvent(e)) && e.pointerType !== 'touch') {
                 const rect = infCanvas.getBoundingClientRect();
                 state.eraserCursorScreen = { x: e.clientX - rect.left, y: e.clientY - rect.top };
-                scheduleLiveRender(null);
+                scheduleLiveOverlayRender();
             }
             return;
         }
@@ -1180,7 +2057,28 @@ export function createBoardController({
         const sy = e.clientY - rect.top;
         state.pointers.set(e.pointerId, { x: sx, y: sy, type: e.pointerType });
 
-        // Controllo movimento per long-press sblocco immagine
+        // Spostamento / ridimensionamento testo libero selezionato
+        if (state.textSelection.dragMode && state.textSelection.dragPointerId === e.pointerId) {
+            const card = state.cards.find((c) => c.id === state.textSelection.selectedId);
+            if (card) {
+                const dxScreen = sx - state.textSelection.startX;
+                const dyScreen = sy - state.textSelection.startY;
+                if (Math.hypot(dxScreen, dyScreen) > 4) state.textSelection.moved = true;
+
+                if (state.textSelection.dragMode === 'move') {
+                    card.wx = state.textSelection.startWx + dxScreen / state.cam.zoom;
+                    card.wy = state.textSelection.startWy + dyScreen / state.cam.zoom;
+                } else if (state.textSelection.dragMode === 'resize') {
+                    card.width = Math.round(Math.max(
+                        MIN_TEXT_WIDTH,
+                        Math.min(MAX_TEXT_WIDTH, state.textSelection.startW + dxScreen / state.cam.zoom)
+                    ));
+                }
+                renderInfiniteBoard();
+            }
+            return;
+        }
+
         if (state.imgUnlock.pointerId === e.pointerId && !state.imgUnlock.moved) {
             if (Math.hypot(sx - state.imgUnlock.startX, sy - state.imgUnlock.startY) > 12) {
                 state.imgUnlock.moved = true;
@@ -1238,7 +2136,7 @@ export function createBoardController({
                 state.eraserCursorScreen = { x: esx, y: esy };
                 eraseAtWorldPoint(screenToWorld(esx, esy));
             }
-            scheduleLiveRender(null);
+            scheduleLiveOverlayRender();
             return;
         }
 
@@ -1249,7 +2147,7 @@ export function createBoardController({
                 const last = state.lasso.path[state.lasso.path.length - 1];
                 if (!last || Math.hypot(wp.x - last.x, wp.y - last.y) > 4 / state.cam.zoom) {
                     state.lasso.path.push(wp);
-                    scheduleLiveRender(null);
+                    scheduleLiveOverlayRender();
                 }
                 return;
             }
@@ -1299,24 +2197,18 @@ export function createBoardController({
             return;
         }
 
-        // Scrittura attiva: massima sensibilità (0.1 / zoom) su tutti i coalescedEvents + rAF decoupled
+        // Scrittura attiva: input grezzo 1:1 da getCoalescedEvents + soglia spaziale 1.2 / zoom (zero lag)
         if (state.activeStroke && state.activeStrokePointerId === e.pointerId && !state.snappedCurrent) {
             const coalesced = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [e];
             const events = coalesced && coalesced.length > 0 ? coalesced : [e];
-            const minDist = 0.1 / state.cam.zoom;
+            const minDist = 1.2 / state.cam.zoom;
 
             for (const ev of events) {
-                const esx = ev.clientX - rect.left;
-                const esy = ev.clientY - rect.top;
-                const ts = ev.timeStamp || performance.now();
-                const smoothed = filter2D.filter(esx, esy, ts);
-                const wp = screenToWorld(smoothed.x, smoothed.y);
-                const pressure = ev.pointerType === 'pen' ? (ev.pressure || 0.5) : 0.5;
-
+                const wp = screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
                 const pts = state.activeStroke.points;
                 const lastPt = pts[pts.length - 1];
-                if (Math.hypot(wp.x - lastPt.x, wp.y - lastPt.y) > minDist) {
-                    pts.push({ x: wp.x, y: wp.y, p: pressure, t: ts });
+                if (Math.hypot(wp.x - lastPt.x, wp.y - lastPt.y) >= minDist) {
+                    pts.push({ x: wp.x, y: wp.y });
                 }
 
                 // Hold-to-Snap forme
@@ -1328,33 +2220,18 @@ export function createBoardController({
                         state.activeStroke.points = snapped.points;
                         state.activeStroke.isSnapped = true;
                         state.snappedCurrent = true;
-                        resetBakedLiveBuffer();
                         if (onToast) onToast(snapped.label);
-                        renderLiveOverlayNow(null);
+                        renderLiveOverlayNow();
                     }
                 }, state.snapDelayMs);
             }
 
-            let predictedPts = null;
-            if (typeof e.getPredictedEvents === 'function') {
-                const pred = e.getPredictedEvents();
-                if (pred && pred.length > 0) {
-                    predictedPts = [];
-                    for (let i = 0; i < Math.min(3, pred.length); i++) {
-                        const pe = pred[i];
-                        const pwp = screenToWorld(pe.clientX - rect.left, pe.clientY - rect.top);
-                        predictedPts.push({
-                            x: pwp.x,
-                            y: pwp.y,
-                            p: pe.pointerType === 'pen' ? (pe.pressure || 0.5) : 0.5,
-                            t: pe.timeStamp || performance.now()
-                        });
-                    }
-                }
+            // Penna: disegno sincrono O(1) immediato; Evidenziatore: singolo passaggio su rAF
+            if (state.activeStroke.isHighlighter) {
+                scheduleFastLiveStroke();
+            } else {
+                appendFastLiveStrokeSegments();
             }
-
-            // Singolo scheduling rAF per evitare ridisegni multipli nello stesso frame
-            scheduleLiveRender(predictedPts);
         }
     });
 
@@ -1363,13 +2240,13 @@ export function createBoardController({
         const finished = state.activeStroke;
         state.activeStroke = null;
         state.activeStrokePointerId = null;
-        resetBakedLiveBuffer();
         clearLiveCanvas();
 
         finalizeStrokeBounds(finished);
         state.strokes.push(finished);
         pushHistory({ type: 'add_stroke', stroke: finished });
 
+        // Genera una sola volta il poligono calligrafico definitivo su #infinite-canvas
         renderStrokeToContext(infCtx, finished, worldToScreen, state.cam.zoom, state.paperTheme);
 
         if (onScheduleSave) onScheduleSave();
@@ -1382,7 +2259,23 @@ export function createBoardController({
         const sx = e.clientX - rect.left;
         const sy = e.clientY - rect.top;
 
-        // Controllo doppio tap diretto su immagine bloccata
+        // Chiusura spostamento / ridimensionamento testo libero
+        if (state.textSelection.dragMode && state.textSelection.dragPointerId === e.pointerId) {
+            const wasMoved = state.textSelection.moved;
+            const beforeSnap = state.textSelection.beforeDragSnapshot;
+            state.textSelection.dragMode = null;
+            state.textSelection.dragPointerId = null;
+            state.textSelection.beforeDragSnapshot = null;
+
+            if (wasMoved && beforeSnap) {
+                pushHistory({ type: 'cards_change', before: beforeSnap, after: cloneCards(state.cards) });
+                if (onScheduleSave) onScheduleSave();
+            }
+            state.pointers.delete(e.pointerId);
+            return;
+        }
+
+        // Doppio tap diretto su immagine bloccata
         if (state.imgUnlock.pointerId === e.pointerId) {
             const wasUnmoved = !state.imgUnlock.moved && Math.hypot(sx - state.imgUnlock.startX, sy - state.imgUnlock.startY) <= 14;
             const tappedImgId = state.imgUnlock.imgId;
@@ -1410,6 +2303,7 @@ export function createBoardController({
             }
         }
 
+        const remainingTouchesBeforeDelete = countActiveTouchPointers();
         state.pointers.delete(e.pointerId);
 
         if (state.activePenPointerId === e.pointerId) state.activePenPointerId = null;
@@ -1479,22 +2373,29 @@ export function createBoardController({
             }
         }
 
+        // CONSOLIDAMENTO ANTI-DROP: cattura punto finale (>= 0.1 / zoom) e salva su pointerup / pointercancel
         if (state.activeStroke && state.activeStrokePointerId === e.pointerId) {
-            // Cattura l'estremità finale reale sull'evento pointerup (critico per tratti veloci/brevi)
-            if (e.type === 'pointerup' && !state.snappedCurrent) {
-                const pts = state.activeStroke.points;
-                const upWp = screenToWorld(sx, sy);
+            const pts = state.activeStroke.points;
+            if (!state.snappedCurrent && Number.isFinite(sx) && Number.isFinite(sy)) {
+                const endWp = screenToWorld(sx, sy);
                 const lastPt = pts[pts.length - 1];
-                if (!lastPt || Math.hypot(upWp.x - lastPt.x, upWp.y - lastPt.y) >= 0.15 / state.cam.zoom) {
-                    pts.push({
-                        x: upWp.x,
-                        y: upWp.y,
-                        p: e.pointerType === 'pen' ? (e.pressure || (lastPt ? lastPt.p : 0.5)) : 0.5,
-                        t: e.timeStamp || performance.now()
-                    });
+                if (!lastPt || Math.hypot(endWp.x - lastPt.x, endWp.y - lastPt.y) >= 0.1 / state.cam.zoom) {
+                    pts.push({ x: endWp.x, y: endWp.y });
                 }
             }
-            commitActiveStroke();
+
+            if (e.type === 'pointerup') {
+                commitActiveStroke();
+            } else if (e.type === 'pointercancel') {
+                // Non scartare tratti reali interrotti da pointercancel su Android se non è un pinch multi-dito
+                if (pts.length >= 2 && remainingTouchesBeforeDelete < 2) {
+                    commitActiveStroke();
+                } else {
+                    state.activeStroke = null;
+                    state.activeStrokePointerId = null;
+                    clearLiveCanvas();
+                }
+            }
         }
     }
 
@@ -1518,7 +2419,7 @@ export function createBoardController({
     }, { passive: false });
 
     // ------------------------------------------------------------------------
-    // IMMAGINI SPAZIALI (SPOSTA, RIDIMENSIONA, SCRIVI SOPRA, SBLOCCO INTUITIVO)
+    // IMMAGINI SPAZIALI
     // ------------------------------------------------------------------------
     function updateSpatialImagesTransform() {
         for (const imgObj of state.images) {
@@ -1660,566 +2561,6 @@ export function createBoardController({
         }
     }
 
-    // ------------------------------------------------------------------------
-    // SCHEDE TESTO SPAZIALI EVOLUTE (PLUS JAKARTA SANS, AUTO-EXPAND,
-    // RIDIMENSIONAMENTO LARGHEZZA, TOOLBAR FORMATTAZIONE & WIKILINKS)
-    // ------------------------------------------------------------------------
-    let focusedCardId = null;
-    let activeCardResize = null;
-    let ocrPendingContext = null;
-    let ocrSelectedFontSize = 16;
-    let ocrBusy = false;
-
-    function autoSizeTextarea(ta) {
-        if (!ta) return;
-        ta.style.height = 'auto';
-        ta.style.height = `${Math.max(28, ta.scrollHeight)}px`;
-    }
-
-    function applyCardVisualStyle(card, el, ta) {
-        const fontSize = card.fontSize || 16;
-        const textColor = card.textColor || 'ink-auto';
-        const resolved = resolveInkColor(textColor, state.paperTheme, false);
-        if (el) el.style.width = `${card.width || 260}px`;
-        if (ta) {
-            ta.style.fontSize = `${fontSize}px`;
-            ta.style.fontWeight = fontSize >= 20 ? '600' : '400';
-            ta.style.color = resolved;
-            autoSizeTextarea(ta);
-        }
-    }
-
-    function renderCardWikiLinks(card, linksEl) {
-        if (!linksEl) return;
-        const regex = /\[\[([^\]]+)\]\]/g;
-        const titles = [];
-        const seen = new Set();
-        let match;
-        while ((match = regex.exec(card.text || '')) !== null) {
-            const clean = match[1].trim();
-            const key = clean.toLowerCase();
-            if (clean && !seen.has(key)) {
-                seen.add(key);
-                titles.push(clean);
-            }
-        }
-        if (titles.length === 0) {
-            linksEl.classList.add('hidden');
-            linksEl.innerHTML = '';
-            return;
-        }
-        linksEl.classList.remove('hidden');
-        linksEl.innerHTML = titles.map((t) => `
-            <button type="button" data-card-wikilink="${escapeHTML(t)}" class="card-wikilink-badge">
-                ${ICON_BOLT_XS}
-                <span class="truncate" style="max-width:160px;">${escapeHTML(t)}</span>
-            </button>
-        `).join('');
-    }
-
-    function syncCardFormatToolbarUI(card) {
-        if (!cardFormatToolbar || !card) return;
-        const curSize = card.fontSize || 16;
-        const curColor = (card.textColor || 'ink-auto').toLowerCase();
-        cardFormatToolbar.querySelectorAll('[data-card-size]').forEach((btn) => {
-            btn.classList.toggle('is-active', parseInt(btn.dataset.cardSize, 10) === curSize);
-        });
-        cardFormatToolbar.querySelectorAll('[data-card-color]').forEach((btn) => {
-            btn.classList.toggle('is-active', btn.dataset.cardColor.toLowerCase() === curColor);
-        });
-    }
-
-    function positionCardFormatToolbar() {
-        if (!cardFormatToolbar || !focusedCardId) return;
-        const card = state.cards.find((c) => c.id === focusedCardId);
-        const el = spatialCardsLayer.querySelector(`[data-card-id="${focusedCardId}"]`);
-        if (!card || !el) {
-            hideCardFormatToolbar();
-            return;
-        }
-        cardFormatToolbar.classList.remove('hidden');
-        syncCardFormatToolbarUI(card);
-
-        const wsRect = workspaceEl.getBoundingClientRect();
-        const cardRect = el.getBoundingClientRect();
-        const barW = cardFormatToolbar.offsetWidth || 320;
-        const barH = cardFormatToolbar.offsetHeight || 42;
-
-        let left = (cardRect.left - wsRect.left) + (cardRect.width * 0.5) - (barW * 0.5);
-        left = Math.max(12, Math.min(infW - barW - 12, left));
-        let top = (cardRect.top - wsRect.top) - barH - 10;
-        if (top < 64) top = (cardRect.bottom - wsRect.top) + 10;
-        if (top + barH > infH - 14) top = Math.max(64, infH - barH - 14);
-
-        cardFormatToolbar.style.left = `${left}px`;
-        cardFormatToolbar.style.top = `${top}px`;
-    }
-
-    function hideCardFormatToolbar() {
-        focusedCardId = null;
-        if (cardFormatToolbar) cardFormatToolbar.classList.add('hidden');
-        spatialCardsLayer.querySelectorAll('.spatial-card.is-focused').forEach((n) => n.classList.remove('is-focused'));
-    }
-
-    function applyQuickInsertToFocusedCard(kind) {
-        if (!focusedCardId) return;
-        const card = state.cards.find((c) => c.id === focusedCardId);
-        const el = spatialCardsLayer.querySelector(`[data-card-id="${focusedCardId}"]`);
-        const ta = el ? el.querySelector('textarea') : null;
-        if (!card || !ta) return;
-
-        const val = ta.value;
-        const selStart = ta.selectionStart ?? val.length;
-        const selEnd = ta.selectionEnd ?? val.length;
-
-        if (kind === 'wikilink') {
-            const selected = val.slice(selStart, selEnd);
-            const insertion = `[[${selected}]]`;
-            ta.value = val.slice(0, selStart) + insertion + val.slice(selEnd);
-            const cursorPos = selected ? selStart + insertion.length : selStart + 2;
-            ta.setSelectionRange(cursorPos, cursorPos);
-        } else {
-            const lineStart = val.lastIndexOf('\n', Math.max(0, selStart - 1)) + 1;
-            const lineRest = val.slice(lineStart);
-            if (kind === 'bullet') {
-                if (lineRest.startsWith('• ')) {
-                    ta.value = val.slice(0, lineStart) + lineRest.slice(2);
-                    const nextPos = Math.max(lineStart, selStart - 2);
-                    ta.setSelectionRange(nextPos, nextPos);
-                } else if (lineRest.startsWith('☐ ') || lineRest.startsWith('☑ ')) {
-                    ta.value = val.slice(0, lineStart) + '• ' + lineRest.slice(2);
-                    ta.setSelectionRange(selStart, selStart);
-                } else {
-                    ta.value = val.slice(0, lineStart) + '• ' + lineRest;
-                    ta.setSelectionRange(selStart + 2, selStart + 2);
-                }
-            } else if (kind === 'checklist') {
-                if (lineRest.startsWith('☐ ')) {
-                    ta.value = val.slice(0, lineStart) + '☑ ' + lineRest.slice(2);
-                    ta.setSelectionRange(selStart, selStart);
-                } else if (lineRest.startsWith('☑ ')) {
-                    ta.value = val.slice(0, lineStart) + lineRest.slice(2);
-                    const nextPos = Math.max(lineStart, selStart - 2);
-                    ta.setSelectionRange(nextPos, nextPos);
-                } else if (lineRest.startsWith('• ')) {
-                    ta.value = val.slice(0, lineStart) + '☐ ' + lineRest.slice(2);
-                    ta.setSelectionRange(selStart, selStart);
-                } else {
-                    ta.value = val.slice(0, lineStart) + '☐ ' + lineRest;
-                    ta.setSelectionRange(selStart + 2, selStart + 2);
-                }
-            }
-        }
-
-        card.text = ta.value;
-        autoSizeTextarea(ta);
-        renderCardWikiLinks(card, el.querySelector('.card-wikilinks-bar'));
-        ta.focus();
-        positionCardFormatToolbar();
-        if (onScheduleSave) onScheduleSave();
-    }
-
-    function updateSpatialCardsTransform() {
-        for (const card of state.cards) {
-            const el = spatialCardsLayer.querySelector(`[data-card-id="${card.id}"]`);
-            if (!el) continue;
-            const sp = worldToScreen(card.wx, card.wy);
-            el.style.left = `${sp.x}px`;
-            el.style.top = `${sp.y}px`;
-            el.style.transform = `scale(${state.cam.zoom})`;
-        }
-        if (focusedCardId) positionCardFormatToolbar();
-    }
-
-    function refreshAllCardsThemeStyle() {
-        for (const card of state.cards) {
-            const el = spatialCardsLayer.querySelector(`[data-card-id="${card.id}"]`);
-            if (!el) continue;
-            applyCardVisualStyle(card, el, el.querySelector('textarea'));
-        }
-    }
-
-    function rebuildSpatialCardsDOM() {
-        spatialCardsLayer.innerHTML = '';
-        for (const card of state.cards) {
-            const el = document.createElement('div');
-            el.className = `spatial-card ${card.id === focusedCardId ? 'is-focused' : ''}`;
-            el.style.width = `${card.width || 260}px`;
-            el.dataset.cardId = card.id;
-
-            el.innerHTML = `
-                <div class="card-drag-bar flex items-center justify-between pb-1">
-                    <span class="card-handle-label text-10 font-mono-code uppercase tracking-wider flex items-center gap-1">${ICON_GRIP_SVG}<span>Nota</span></span>
-                    <button type="button" title="Elimina nota" class="btn-del-card text-rose-300 bg-rose-tint-15 hover-del px-1-5 py-0-5 rounded flex items-center cursor-pointer">${ICON_CLOSE_SVG}</button>
-                </div>
-                <textarea rows="1" placeholder="Scrivi testo o [[Nome Lavagna]]..."
-                    class="spatial-card-textarea bg-transparent focus-none w-full">${escapeHTML(card.text || '')}</textarea>
-                <div class="card-wikilinks-bar hidden"></div>
-                <div class="card-resize-right" title="Trascina per ridimensionare la larghezza"></div>
-                <div class="card-resize-corner" title="Trascina per ridimensionare la larghezza"></div>
-            `;
-
-            const handle = el.querySelector('.card-drag-bar');
-            const delBtn = el.querySelector('.btn-del-card');
-            const ta = el.querySelector('textarea');
-            const linksEl = el.querySelector('.card-wikilinks-bar');
-            const resizeRight = el.querySelector('.card-resize-right');
-            const resizeCorner = el.querySelector('.card-resize-corner');
-
-            delBtn.addEventListener('pointerdown', (ev) => ev.stopPropagation());
-            delBtn.addEventListener('click', (ev) => {
-                ev.stopPropagation();
-                if (focusedCardId === card.id) hideCardFormatToolbar();
-                const before = cloneCards(state.cards);
-                state.cards = state.cards.filter((c) => c.id !== card.id);
-                pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
-                rebuildSpatialCardsDOM();
-                if (onScheduleSave) onScheduleSave();
-            });
-
-            handle.addEventListener('pointerdown', (ev) => {
-                if (ev.target.closest('.btn-del-card')) return;
-                ev.stopPropagation();
-                activeCardDrag = {
-                    card,
-                    startX: ev.clientX,
-                    startY: ev.clientY,
-                    startWx: card.wx,
-                    startWy: card.wy,
-                    beforeCards: cloneCards(state.cards)
-                };
-            });
-
-            const startWidthResize = (ev) => {
-                ev.stopPropagation();
-                ev.preventDefault();
-                activeCardResize = {
-                    card,
-                    el,
-                    ta,
-                    startX: ev.clientX,
-                    startW: card.width || 260,
-                    beforeCards: cloneCards(state.cards)
-                };
-            };
-            resizeRight.addEventListener('pointerdown', startWidthResize);
-            resizeCorner.addEventListener('pointerdown', startWidthResize);
-
-            ta.addEventListener('pointerdown', (ev) => ev.stopPropagation());
-            ta.addEventListener('focus', () => {
-                spatialCardsLayer.querySelectorAll('.spatial-card.is-focused').forEach((n) => n.classList.remove('is-focused'));
-                el.classList.add('is-focused');
-                focusedCardId = card.id;
-                positionCardFormatToolbar();
-            });
-            ta.addEventListener('input', () => {
-                card.text = ta.value;
-                autoSizeTextarea(ta);
-                renderCardWikiLinks(card, linksEl);
-                if (focusedCardId === card.id) positionCardFormatToolbar();
-                if (onScheduleSave) onScheduleSave();
-            });
-
-            linksEl.addEventListener('pointerdown', (ev) => ev.stopPropagation());
-            linksEl.addEventListener('click', (ev) => {
-                const badge = ev.target.closest('[data-card-wikilink]');
-                if (badge && onOpenWikiLink) {
-                    ev.stopPropagation();
-                    onOpenWikiLink(badge.dataset.cardWikilink);
-                }
-            });
-
-            spatialCardsLayer.appendChild(el);
-            applyCardVisualStyle(card, el, ta);
-            renderCardWikiLinks(card, linksEl);
-        }
-        updateSpatialCardsTransform();
-    }
-
-    function addTextCard(customOpts = {}) {
-        const before = cloneCards(state.cards);
-        const newCard = {
-            id: 'c_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 4),
-            wx: customOpts.wx !== undefined ? customOpts.wx : state.cam.x - 130,
-            wy: customOpts.wy !== undefined ? customOpts.wy : state.cam.y - 45,
-            width: Math.max(MIN_CARD_WIDTH, Math.min(MAX_CARD_WIDTH, customOpts.width || 260)),
-            fontSize: customOpts.fontSize || 16,
-            textColor: customOpts.textColor || 'ink-auto',
-            text: customOpts.text || ''
-        };
-        state.cards.push(newCard);
-        if (customOpts.recordHistory !== false) {
-            pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
-        }
-        rebuildSpatialCardsDOM();
-        if (onScheduleSave) onScheduleSave();
-
-        if (customOpts.focusNew !== false) {
-            const newTa = spatialCardsLayer.querySelector(`[data-card-id="${newCard.id}"] textarea`);
-            if (newTa) {
-                requestAnimationFrame(() => {
-                    newTa.focus();
-                    autoSizeTextarea(newTa);
-                });
-            }
-        }
-        return newCard;
-    }
-
-    function initCardFormatToolbarEvents() {
-        if (!cardFormatToolbar) return;
-        // Impedisce alla toolbar di rubare il focus (e chiudere la tastiera virtuale tablet)
-        cardFormatToolbar.addEventListener('pointerdown', (ev) => {
-            ev.stopPropagation();
-            ev.preventDefault();
-        });
-
-        cardFormatToolbar.querySelectorAll('[data-card-size]').forEach((btn) => {
-            btn.addEventListener('click', (ev) => {
-                ev.stopPropagation();
-                if (!focusedCardId) return;
-                const card = state.cards.find((c) => c.id === focusedCardId);
-                const el = spatialCardsLayer.querySelector(`[data-card-id="${focusedCardId}"]`);
-                if (!card || !el) return;
-                const nextSize = parseInt(btn.dataset.cardSize, 10) || 16;
-                if ((card.fontSize || 16) === nextSize) return;
-                const before = cloneCards(state.cards);
-                card.fontSize = nextSize;
-                pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
-                applyCardVisualStyle(card, el, el.querySelector('textarea'));
-                positionCardFormatToolbar();
-                if (onScheduleSave) onScheduleSave();
-            });
-        });
-
-        cardFormatToolbar.querySelectorAll('[data-card-color]').forEach((btn) => {
-            btn.addEventListener('click', (ev) => {
-                ev.stopPropagation();
-                if (!focusedCardId) return;
-                const card = state.cards.find((c) => c.id === focusedCardId);
-                const el = spatialCardsLayer.querySelector(`[data-card-id="${focusedCardId}"]`);
-                if (!card || !el) return;
-                const nextColor = btn.dataset.cardColor || 'ink-auto';
-                const before = cloneCards(state.cards);
-                card.textColor = nextColor;
-                pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
-                applyCardVisualStyle(card, el, el.querySelector('textarea'));
-                syncCardFormatToolbarUI(card);
-                if (onScheduleSave) onScheduleSave();
-            });
-        });
-
-        cardFormatToolbar.querySelectorAll('[data-card-insert]').forEach((btn) => {
-            btn.addEventListener('click', (ev) => {
-                ev.stopPropagation();
-                applyQuickInsertToFocusedCard(btn.dataset.cardInsert);
-            });
-        });
-
-        // Nascondi toolbar quando si tocca fuori dalla scheda e dalla toolbar stessa
-        document.addEventListener('pointerdown', (ev) => {
-            if (!focusedCardId) return;
-            if (cardFormatToolbar.contains(ev.target)) return;
-            const activeEl = spatialCardsLayer.querySelector(`[data-card-id="${focusedCardId}"]`);
-            if (activeEl && activeEl.contains(ev.target)) return;
-            hideCardFormatToolbar();
-        });
-    }
-
-    // ------------------------------------------------------------------------
-    // CONVERSIONE SCRITTURA A MANO -> TESTO (OCR LOCALE DA SELEZIONE LAZO)
-    // ------------------------------------------------------------------------
-    function closeOcrPreviewModal() {
-        ocrPendingContext = null;
-        if (ocrPreviewModal) ocrPreviewModal.classList.add('hidden');
-    }
-
-    function openOcrPreviewModal(recognizedText, confidence, context) {
-        if (!ocrPreviewModal) return;
-        ocrPendingContext = context;
-        ocrSelectedFontSize = 16;
-
-        const ta = document.getElementById('ocr-preview-textarea');
-        const confEl = document.getElementById('ocr-confidence-badge');
-        if (ta) {
-            ta.value = recognizedText || '';
-            ta.style.fontSize = `${ocrSelectedFontSize}px`;
-        }
-        if (confEl) {
-            confEl.textContent = recognizedText
-                ? `AFFIDABILITÀ ${Math.max(1, confidence)}%`
-                : 'NESSUN TESTO RILEVATO';
-        }
-        ocrPreviewModal.querySelectorAll('.ocr-size-btn').forEach((b) => {
-            b.classList.toggle('is-active', parseInt(b.dataset.ocrSize, 10) === ocrSelectedFontSize);
-        });
-        ocrPreviewModal.classList.remove('hidden');
-        if (ta) {
-            setTimeout(() => {
-                ta.focus();
-                ta.setSelectionRange(ta.value.length, ta.value.length);
-            }, 30);
-        }
-    }
-
-    async function startLassoOcrConversion() {
-        if (ocrBusy || state.lasso.selectedIndices.length === 0 || !state.lasso.bbox) return;
-        ocrBusy = true;
-
-        const ocrBtn = lassoActionBar ? lassoActionBar.querySelector('[data-lasso-action="ocr"]') : null;
-        if (ocrBtn) {
-            ocrBtn.disabled = true;
-            ocrBtn.classList.add('is-active');
-        }
-
-        const selectedIndices = [...state.lasso.selectedIndices];
-        const selectedStrokes = selectedIndices.map((i) => state.strokes[i]).filter(Boolean);
-        const bboxCopy = { ...state.lasso.bbox };
-
-        if (onToast) onToast('Lettura scrittura...');
-
-        try {
-            const { text, confidence } = await recognizeHandwriting(selectedStrokes, (m) => {
-                if (m.status === 'loading tesseract core' || m.status === 'loading language traineddata') {
-                    if (onToast) onToast('Inizializzazione motore OCR locale...');
-                }
-            });
-
-            openOcrPreviewModal(text, confidence, {
-                selectedIndices,
-                bbox: bboxCopy
-            });
-        } catch (err) {
-            console.error(err);
-            if (onToast) onToast('Motore OCR non disponibile offline al primo avvio');
-        } finally {
-            ocrBusy = false;
-            if (ocrBtn) {
-                ocrBtn.disabled = false;
-                ocrBtn.classList.remove('is-active');
-            }
-        }
-    }
-
-    function initOcrModalEvents() {
-        if (!ocrPreviewModal) return;
-        const ta = document.getElementById('ocr-preview-textarea');
-        const closeBtn = document.getElementById('btn-close-ocr-modal');
-        const replaceBtn = document.getElementById('btn-ocr-replace');
-        const keepBtn = document.getElementById('btn-ocr-keep');
-        const copyBtn = document.getElementById('btn-ocr-copy');
-
-        if (closeBtn) closeBtn.addEventListener('click', closeOcrPreviewModal);
-        ocrPreviewModal.addEventListener('click', (ev) => {
-            if (ev.target === ocrPreviewModal) closeOcrPreviewModal();
-        });
-
-        ocrPreviewModal.querySelectorAll('.ocr-size-btn').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                ocrSelectedFontSize = parseInt(btn.dataset.ocrSize, 10) || 16;
-                ocrPreviewModal.querySelectorAll('.ocr-size-btn').forEach((b) => {
-                    b.classList.toggle('is-active', b === btn);
-                });
-                if (ta) ta.style.fontSize = `${ocrSelectedFontSize}px`;
-            });
-        });
-
-        // 1. Sostituisci tratti (singolo passo atomico Undo/Redo)
-        if (replaceBtn) {
-            replaceBtn.addEventListener('click', () => {
-                if (!ocrPendingContext) return;
-                const finalText = (ta ? ta.value : '').trim();
-                if (!finalText) {
-                    if (onToast) onToast('Inserisci o correggi il testo prima di confermare');
-                    return;
-                }
-                const { selectedIndices, bbox } = ocrPendingContext;
-                const beforeCards = cloneCards(state.cards);
-                const sortedDesc = [...selectedIndices].sort((a, b) => b - a);
-                const deletedEntries = [];
-                for (const idx of sortedDesc) {
-                    if (state.strokes[idx]) {
-                        deletedEntries.push({ index: idx, stroke: state.strokes[idx] });
-                        state.strokes.splice(idx, 1);
-                    }
-                }
-
-                const cardW = Math.max(220, Math.min(540, Math.round((bbox.maxX - bbox.minX) + 44)));
-                addTextCard({
-                    wx: bbox.minX,
-                    wy: bbox.minY,
-                    width: cardW,
-                    fontSize: ocrSelectedFontSize,
-                    textColor: 'ink-auto',
-                    text: finalText,
-                    recordHistory: false,
-                    focusNew: false
-                });
-
-                pushHistory({
-                    type: 'ocr_replace',
-                    deletedEntries,
-                    beforeCards,
-                    afterCards: cloneCards(state.cards)
-                });
-
-                closeOcrPreviewModal();
-                clearLassoSelection(true);
-                if (onScheduleSave) onScheduleSave();
-                if (onToast) onToast('Tratti convertiti in scheda testo');
-            });
-        }
-
-        // 2. Mantieni entrambi (crea la scheda testo subito sotto i tratti)
-        if (keepBtn) {
-            keepBtn.addEventListener('click', () => {
-                if (!ocrPendingContext) return;
-                const finalText = (ta ? ta.value : '').trim();
-                if (!finalText) {
-                    if (onToast) onToast('Inserisci o correggi il testo prima di confermare');
-                    return;
-                }
-                const { bbox } = ocrPendingContext;
-                const cardW = Math.max(220, Math.min(540, Math.round((bbox.maxX - bbox.minX) + 44)));
-                addTextCard({
-                    wx: bbox.minX,
-                    wy: bbox.maxY + 14 / state.cam.zoom,
-                    width: cardW,
-                    fontSize: ocrSelectedFontSize,
-                    textColor: 'ink-auto',
-                    text: finalText,
-                    recordHistory: true,
-                    focusNew: false
-                });
-                closeOcrPreviewModal();
-                clearLassoSelection(true);
-                if (onToast) onToast('Scheda testo aggiunta sotto i tratti');
-            });
-        }
-
-        // 3. Copia negli appunti
-        if (copyBtn) {
-            copyBtn.addEventListener('click', async () => {
-                const textToCopy = (ta ? ta.value : '').trim();
-                if (!textToCopy) {
-                    if (onToast) onToast('Nessun testo da copiare');
-                    return;
-                }
-                try {
-                    if (navigator.clipboard && navigator.clipboard.writeText) {
-                        await navigator.clipboard.writeText(textToCopy);
-                    } else if (ta) {
-                        ta.select();
-                        document.execCommand('copy');
-                    }
-                    if (onToast) onToast('Testo copiato negli appunti');
-                } catch {
-                    if (onToast) onToast('Impossibile accedere agli appunti');
-                }
-            });
-        }
-    }
-
     window.addEventListener('pointermove', (ev) => {
         if (activeImageInteraction) {
             const { type, imgObj, el, startX, startY, startWx, startWy, startW } = activeImageInteraction;
@@ -2235,23 +2576,9 @@ export function createBoardController({
                 el.style.height = `${imgObj.height}px`;
             }
         }
-        if (activeCardDrag) {
-            const { card, startX, startY, startWx, startWy } = activeCardDrag;
-            card.wx = startWx + (ev.clientX - startX) / state.cam.zoom;
-            card.wy = startWy + (ev.clientY - startY) / state.cam.zoom;
-            updateSpatialCardsTransform();
-        }
-        if (activeCardResize) {
-            const { card, el, ta, startX, startW } = activeCardResize;
-            const nextW = Math.round(Math.max(MIN_CARD_WIDTH, Math.min(MAX_CARD_WIDTH, startW + (ev.clientX - startX) / state.cam.zoom)));
-            card.width = nextW;
-            el.style.width = `${nextW}px`;
-            autoSizeTextarea(ta);
-            if (focusedCardId === card.id) positionCardFormatToolbar();
-        }
     });
 
-    function endDomInteractions() {
+    function endImageInteraction() {
         if (activeImageInteraction) {
             pushHistory({
                 type: 'images_change',
@@ -2261,28 +2588,10 @@ export function createBoardController({
             activeImageInteraction = null;
             if (onScheduleSave) onScheduleSave();
         }
-        if (activeCardDrag) {
-            pushHistory({
-                type: 'cards_change',
-                before: activeCardDrag.beforeCards,
-                after: cloneCards(state.cards)
-            });
-            activeCardDrag = null;
-            if (onScheduleSave) onScheduleSave();
-        }
-        if (activeCardResize) {
-            pushHistory({
-                type: 'cards_change',
-                before: activeCardResize.beforeCards,
-                after: cloneCards(state.cards)
-            });
-            activeCardResize = null;
-            if (onScheduleSave) onScheduleSave();
-        }
     }
 
-    window.addEventListener('pointerup', endDomInteractions);
-    window.addEventListener('pointercancel', endDomInteractions);
+    window.addEventListener('pointerup', endImageInteraction);
+    window.addEventListener('pointercancel', endImageInteraction);
 
     // ------------------------------------------------------------------------
     // COLOR PICKER CONTINUO HSV + INPUT HEX + PALETTE PERSONALIZZABILE
@@ -2509,6 +2818,7 @@ export function createBoardController({
     function setTool(toolName) {
         state.tool = toolName;
         if (toolName !== 'lasso') clearLassoSelection(true);
+        if (toolName !== 'pan' && toolName !== 'lasso') clearTextSelection();
         if (state.imageEditMode && (toolName === 'pen' || toolName === 'highlighter' || toolName === 'eraser' || toolName === 'lasso')) {
             toggleImageEditMode(false);
         }
@@ -2525,7 +2835,7 @@ export function createBoardController({
         state.paperTheme = themeKey;
         if (workspaceEl) workspaceEl.dataset.paperTheme = themeKey;
         if (onColorChange) onColorChange(state.color, resolveInkColor(state.color, state.paperTheme, false));
-        refreshAllCardsThemeStyle();
+        if (state.textSelection.editingId) syncInlineTextareaTransform();
         renderInfiniteBoard();
         renderLiveOverlayNow();
     }
@@ -2558,23 +2868,22 @@ export function createBoardController({
 
     function loadNeuron(mem) {
         clearLassoSelection(false);
-        hideCardFormatToolbar();
+        clearTextSelection();
         closeOcrPreviewModal();
         clearHistory();
         cancelImageLongPress();
         state.activeStroke = null;
         state.activeStrokePointerId = null;
         state.imageEditMode = false;
-        resetBakedLiveBuffer();
 
         state.cam = mem.viewport ? { ...mem.viewport } : { x: 0, y: 0, zoom: 1.0 };
         state.strokes = JSON.parse(JSON.stringify(mem.strokes || []));
         state.cards = JSON.parse(JSON.stringify(mem.cards || []));
         state.images = JSON.parse(JSON.stringify(mem.images || []));
 
+        ensureInlineTextEditorDOM();
         resize();
         rebuildSpatialImagesDOM();
-        rebuildSpatialCardsDOM();
         clearLiveCanvas();
     }
 
@@ -2593,10 +2902,18 @@ export function createBoardController({
         };
     }
 
+    ensureInlineTextEditorDOM();
     initColorPickerEvents();
     initCardFormatToolbarEvents();
     initOcrModalEvents();
     if (workspaceEl) workspaceEl.dataset.paperTheme = state.paperTheme;
+
+    // Ridisegna automaticamente i testi liberi su canvas appena i Google Fonts completano il swap
+    if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+            renderInfiniteBoard();
+        }).catch(() => {});
+    }
 
     return {
         resize,
@@ -2619,7 +2936,7 @@ export function createBoardController({
         insertImage,
         toggleImageEditMode,
         clearLassoSelection,
-        hideCardFormatToolbar,
+        hideCardFormatToolbar: clearTextSelection,
         closeOcrPreviewModal,
         isDrawingActive: () => Boolean(state.activeStroke),
         getState: () => ({

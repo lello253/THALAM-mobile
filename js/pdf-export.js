@@ -2,6 +2,7 @@
 // THALAM // EXPORT PDF MULTI-PAGINA A4 (OFFLINE PURO, POLIGONI INK-ENGINE)
 // ============================================================================
 
+import { getCanvasFontSpec } from './db.js';
 import { finalizeStrokeBounds, renderStrokeToContext, resolveInkColor } from './ink-engine.js';
 
 function wrapCanvasTextLines(ctx, text, maxWidth) {
@@ -176,15 +177,16 @@ export async function exportBoardToPDF({ strokes = [], cards = [], images = [], 
 
         const cardLayouts = [];
         for (const c of cards) {
-            const cw = c.width || 245;
+            if (!c.text || !c.text.trim()) continue;
+            const cw = c.width || 260;
             const fontSize = c.fontSize || 16;
-            const fontWeight = fontSize >= 20 ? '600' : '400';
+            const fontFamily = c.fontFamily || 'Plus Jakarta Sans';
             const lineHeight = Math.round(fontSize * 1.42);
-            mCtx.font = `${fontWeight} ${fontSize}px "Plus Jakarta Sans", Inter, sans-serif`;
-            const lines = wrapCanvasTextLines(mCtx, c.text || '', cw - 24);
-            const ch = Math.max(58, 28 + lines.length * lineHeight);
+            mCtx.font = getCanvasFontSpec(fontFamily, fontSize, 1);
+            const lines = wrapCanvasTextLines(mCtx, c.text || '', cw);
+            const ch = Math.max(lineHeight, lines.length * lineHeight);
             const textColor = resolveInkColor(c.textColor || 'ink-auto', 'paper', true);
-            cardLayouts.push({ card: c, cw, ch, lines, fontSize, fontWeight, lineHeight, textColor });
+            cardLayouts.push({ card: c, cw, ch, lines, fontSize, fontFamily, lineHeight, textColor });
             if (c.wx < minX) minX = c.wx;
             if (c.wy < minY) minY = c.wy;
             if (c.wx + cw > maxX) maxX = c.wx + cw;
@@ -243,34 +245,21 @@ export async function exportBoardToPDF({ strokes = [], cards = [], images = [], 
             });
         }
 
-        // 3. Schede testo spaziali (rispetta width, fontSize, textColor e Plus Jakarta Sans)
+        // 3. Testo libero senza riquadro (rispetta width, fontFamily, fontSize e textColor)
         for (const item of cardLayouts) {
-            const { card, cw, ch, lines, fontSize, fontWeight, lineHeight, textColor } = item;
+            const { card, lines, fontSize, fontFamily, lineHeight, textColor } = item;
             const cx = (card.wx - minX) * scale;
             const cy = (card.wy - minY) * scale;
-            const w = cw * scale;
-            const h = ch * scale;
-            const r = 10 * scale;
 
             ctx.save();
-            ctx.fillStyle = '#f8fafc';
-            ctx.strokeStyle = '#cbd5e1';
-            ctx.lineWidth = Math.max(1, 1.2 * scale);
-
-            ctx.beginPath();
-            drawRoundedRectPath(ctx, cx, cy, w, h, r);
-            ctx.fill();
-            ctx.stroke();
-
             ctx.fillStyle = textColor;
-            ctx.font = `${fontWeight} ${fontSize * scale}px "Plus Jakarta Sans", Inter, sans-serif`;
+            ctx.font = getCanvasFontSpec(fontFamily, fontSize, scale);
             ctx.textBaseline = 'top';
-            const padX = 12 * scale;
-            let ty = cy + 12 * scale;
+            let ty = cy;
             const lineH = lineHeight * scale;
 
             for (const line of lines) {
-                ctx.fillText(line, cx + padX, ty);
+                ctx.fillText(line, cx, ty);
                 ty += lineH;
             }
             ctx.restore();

@@ -11,7 +11,7 @@
     <link rel="manifest" href="./manifest.json">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@500;700&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Lora:wght@400;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@400;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="./css/styles.css">
 </head>
 <body>
@@ -223,8 +223,14 @@
                         </button>
                     </div>
 
-                    <!-- Mini-Toolbar Formattazione Flottante Scheda Testo -->
+                    <!-- Mini-Toolbar Formattazione Flottante Testo Libero -->
                     <div id="card-format-toolbar" class="hidden liquid-glass">
+                        <!-- Selettore Rapido Multi-Font -->
+                        <button id="btn-card-font" type="button" title="Cambia carattere tipografico" class="fmt-font-trigger">
+                            <span id="btn-card-font-label" style="font-family:'Plus Jakarta Sans',sans-serif;">Jakarta</span>
+                            <svg style="width:12px;height:12px;flex-shrink:0;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+                        </button>
+                        <span class="header-divider"></span>
                         <div class="flex items-center gap-1">
                             <button type="button" data-card-size="13" title="Testo piccolo (13px)" class="fmt-size-btn font-mono-code">S</button>
                             <button type="button" data-card-size="16" title="Testo normale (16px)" class="fmt-size-btn font-mono-code is-active">M</button>
@@ -251,12 +257,41 @@
                                     <rect x="3" y="5" width="6" height="6" rx="1"/><path d="m3 17 2 2 4-4"/><path d="M13 8h8"/><path d="M13 17h8"/>
                                 </svg>
                             </button>
-                            <button type="button" data-card-insert="wikilink" title="Inserisci link sinaptico [[Titolo]]" class="fmt-action-btn font-mono-code">
+                            <button type="button" data-card-insert="wikilink" title="Inserisci link sinaptico [[Titolo]]" class="fmt-action-btn">
                                 <svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                                     <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>
                                 </svg>
                             </button>
+                            <button type="button" data-card-action="edit" title="Modifica testo" class="fmt-action-btn">
+                                <svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+                                </svg>
+                            </button>
+                            <button type="button" data-card-action="delete" title="Elimina testo" class="fmt-action-btn text-rose-300 hover-del">
+                                <svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M18 6 6 18"/><path d="m6 6 12 12"/>
+                                </svg>
+                            </button>
                         </div>
+                    </div>
+
+                    <!-- Popover Anteprima 5 Font Complementari -->
+                    <div id="card-font-menu" class="hidden liquid-glass">
+                        <button type="button" data-card-font="Plus Jakarta Sans" class="font-option-btn is-active" style="font-family:'Plus Jakarta Sans',sans-serif;">
+                            <span>Plus Jakarta Sans</span><span class="font-option-tag">Editoriale</span>
+                        </button>
+                        <button type="button" data-card-font="Caveat" class="font-option-btn" style="font-family:'Caveat',cursive;font-size:16px;">
+                            <span>Caveat</span><span class="font-option-tag">Calligrafico</span>
+                        </button>
+                        <button type="button" data-card-font="JetBrains Mono" class="font-option-btn" style="font-family:'JetBrains Mono',monospace;font-size:12px;">
+                            <span>JetBrains Mono</span><span class="font-option-tag">Codice</span>
+                        </button>
+                        <button type="button" data-card-font="Lora" class="font-option-btn" style="font-family:'Lora',serif;">
+                            <span>Lora</span><span class="font-option-tag">Serif</span>
+                        </button>
+                        <button type="button" data-card-font="Space Grotesk" class="font-option-btn" style="font-family:'Space Grotesk',sans-serif;">
+                            <span>Space Grotesk</span><span class="font-option-tag">Sci-Fi</span>
+                        </button>
                     </div>
                 </div>
 
@@ -557,6 +592,16 @@
 
             <textarea id="ocr-preview-textarea" rows="5" placeholder="Nessun testo riconosciuto: puoi scriverlo o correggerlo qui..."
                 class="ocr-textarea w-full rounded-2xl bg-glass-5 border-15 p-3-5 text-white focus-border select-text"></textarea>
+
+            <!-- Selettore Rapido Multi-Font Anteprima OCR -->
+            <div class="flex flex-wrap items-center gap-1-5">
+                <span class="text-10 font-mono-code text-slate-400 mr-1">FONT:</span>
+                <button type="button" data-ocr-font="Plus Jakarta Sans" class="ocr-font-btn is-active" style="font-family:'Plus Jakarta Sans',sans-serif;">Jakarta</button>
+                <button type="button" data-ocr-font="Caveat" class="ocr-font-btn" style="font-family:'Caveat',cursive;font-size:15px;">Caveat</button>
+                <button type="button" data-ocr-font="JetBrains Mono" class="ocr-font-btn" style="font-family:'JetBrains Mono',monospace;font-size:11px;">Mono</button>
+                <button type="button" data-ocr-font="Lora" class="ocr-font-btn" style="font-family:'Lora',serif;">Lora</button>
+                <button type="button" data-ocr-font="Space Grotesk" class="ocr-font-btn" style="font-family:'Space Grotesk',sans-serif;">Grotesk</button>
+            </div>
 
             <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
                 <div class="flex items-center gap-1-5">

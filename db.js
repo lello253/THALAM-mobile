@@ -1,0 +1,211 @@
+// ============================================================================
+// THALAM // DATABASE INDEXEDDB, COSTANTI ANATOMICHE, TEMI & HELPER BACKUP
+// ============================================================================
+
+export const DEFAULT_LOBE_CONFIG = {
+    CORTEX_FRONTAL: { key: 'CORTEX_FRONTAL', name: 'Lobo Frontale', subtitle: 'Area Principale 1', hex: '#38bdf8', rgb: [56, 189, 248], rgbStr: '56,189,248' },
+    CORTEX_TEMPORAL: { key: 'CORTEX_TEMPORAL', name: 'Lobo Temporale', subtitle: 'Appunti & Idee', hex: '#c084fc', rgb: [192, 132, 252], rgbStr: '192,132,252' },
+    CORTEX_PARIETAL: { key: 'CORTEX_PARIETAL', name: 'Lobo Parietale', subtitle: 'Schemi & Analisi', hex: '#2dd4bf', rgb: [45, 212, 191], rgbStr: '45,212,191' },
+    CORTEX_OCCIPITAL: { key: 'CORTEX_OCCIPITAL', name: 'Lobo Occipitale', subtitle: 'Mappe & Disegni', hex: '#fbbf24', rgb: [251, 191, 36], rgbStr: '251,191,36' },
+    CEREBELLUM_FOLIA: { key: 'CEREBELLUM_FOLIA', name: 'Cervelletto', subtitle: 'Esercizi & Ripasso', hex: '#d946ef', rgb: [217, 70, 239], rgbStr: '217,70,239' },
+    SPINAL_LONGTERM: { key: 'SPINAL_LONGTERM', name: 'Midollo Spinale', subtitle: 'Archivio Storico', hex: '#fb7185', rgb: [251, 113, 133], rgbStr: '251,113,133' }
+};
+
+export const LOBE_CONFIG = JSON.parse(JSON.stringify(DEFAULT_LOBE_CONFIG));
+
+export const LOBE_ORDER = [
+    'CORTEX_FRONTAL',
+    'CORTEX_PARIETAL',
+    'CORTEX_TEMPORAL',
+    'CORTEX_OCCIPITAL',
+    'CEREBELLUM_FOLIA',
+    'SPINAL_LONGTERM'
+];
+
+export const THEMES = {
+    aether: { primary: '#7dd3fc', secondary: '#c084fc', rgb1: [125, 211, 252], rgb2: [192, 132, 252] },
+    solaris: { primary: '#fbbf24', secondary: '#fb923c', rgb1: [251, 191, 36], rgb2: [251, 146, 60] },
+    abyss: { primary: '#2dd4bf', secondary: '#6ee7b7', rgb1: [45, 212, 191], rgb2: [110, 231, 183] },
+    singularity: { primary: '#fb7185', secondary: '#f43f5e', rgb1: [251, 113, 133], rgb2: [244, 63, 94] }
+};
+
+export const PAPER_THEMES = {
+    obsidian: {
+        key: 'obsidian',
+        name: 'Ossidiana',
+        bg: '#030408',
+        swatch: '#030408',
+        isLight: false,
+        dotColor: null,
+        lineColor: null
+    },
+    paper: {
+        key: 'paper',
+        name: 'Carta Bianca',
+        bg: '#ffffff',
+        swatch: '#ffffff',
+        isLight: true,
+        dotColor: 'rgba(15, 23, 42, 0.22)',
+        lineColor: 'rgba(15, 23, 42, 0.09)'
+    },
+    ivory: {
+        key: 'ivory',
+        name: 'Avorio',
+        bg: '#f8f3e8',
+        swatch: '#f8f3e8',
+        isLight: true,
+        dotColor: 'rgba(120, 98, 70, 0.24)',
+        lineColor: 'rgba(120, 98, 70, 0.11)'
+    },
+    slate: {
+        key: 'slate',
+        name: 'Ardesia',
+        bg: '#182234',
+        swatch: '#182234',
+        isLight: false,
+        dotColor: 'rgba(226, 232, 240, 0.22)',
+        lineColor: 'rgba(226, 232, 240, 0.10)'
+    }
+};
+
+export const PAPER_THEME_ORDER = ['obsidian', 'paper', 'ivory', 'slate'];
+
+export const DEFAULT_PALETTE = [
+    '#7dd3fc',
+    '#c084fc',
+    '#2dd4bf',
+    '#fbbf24',
+    '#fb7185'
+];
+
+export const BACKUP_REMINDER_DAYS = 7;
+export const BACKUP_REMINDER_MS = BACKUP_REMINDER_DAYS * 24 * 60 * 60 * 1000;
+
+export function getLobeStyle(regionOrLobe) {
+    if (regionOrLobe === 'CORTEX_FRONTAL' || regionOrLobe === 'MOTOR_CORTEX_M1') return LOBE_CONFIG.CORTEX_FRONTAL;
+    if (regionOrLobe === 'CORTEX_TEMPORAL') return LOBE_CONFIG.CORTEX_TEMPORAL;
+    if (regionOrLobe === 'CORTEX_PARIETAL') return LOBE_CONFIG.CORTEX_PARIETAL;
+    if (regionOrLobe === 'CORTEX_OCCIPITAL') return LOBE_CONFIG.CORTEX_OCCIPITAL;
+    if (regionOrLobe === 'CEREBELLUM_FOLIA') return LOBE_CONFIG.CEREBELLUM_FOLIA;
+    if (
+        regionOrLobe === 'SPINAL_LONGTERM' ||
+        (regionOrLobe && (
+            regionOrLobe.startsWith('SPINAL_') ||
+            regionOrLobe.includes('GANGLION') ||
+            regionOrLobe.includes('CAUDA') ||
+            regionOrLobe.includes('CONUS') ||
+            regionOrLobe.includes('RECEPTOR')
+        ))
+    ) {
+        return LOBE_CONFIG.SPINAL_LONGTERM;
+    }
+    return null;
+}
+
+export function escapeHTML(str) {
+    return String(str).replace(/[&<>'"]/g, (tag) => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        "'": '&#39;',
+        '"': '&quot;'
+    }[tag]));
+}
+
+export function hasMeaningfulVaultContent(neurons) {
+    return (neurons || []).some((n) =>
+        n.id !== 'mem_welcome' ||
+        (Array.isArray(n.strokes) && n.strokes.length > 0) ||
+        (Array.isArray(n.images) && n.images.length > 0) ||
+        (Array.isArray(n.cards) && n.cards.length > 1)
+    );
+}
+
+export function getDaysSinceLastBackup(lastBackupTimestamp) {
+    if (!lastBackupTimestamp) return null;
+    return Math.floor((Date.now() - lastBackupTimestamp) / (24 * 60 * 60 * 1000));
+}
+
+export function isBackupOverdue(neurons, lastBackupTimestamp, dismissedThisSession) {
+    if (dismissedThisSession) return false;
+    if (!hasMeaningfulVaultContent(neurons)) return false;
+    if (!lastBackupTimestamp) return true;
+    return (Date.now() - lastBackupTimestamp) >= BACKUP_REMINDER_MS;
+}
+
+export function formatLastBackupLabel(lastBackupTimestamp) {
+    if (!lastBackupTimestamp) return 'Ultimo backup: mai effettuato';
+    const days = getDaysSinceLastBackup(lastBackupTimestamp);
+    const dateStr = new Date(lastBackupTimestamp).toLocaleDateString('it-IT', {
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric'
+    });
+    if (days === 0) return `Ultimo backup: oggi (${dateStr})`;
+    if (days === 1) return `Ultimo backup: ieri (${dateStr})`;
+    return `Ultimo backup: ${days} giorni fa (${dateStr})`;
+}
+
+// Database offline illimitato (schema ThalamVaultDB_v1 invariato e 100% retrocompatibile)
+export const ThalamDB = {
+    db: null,
+    async init() {
+        return new Promise((resolve, reject) => {
+            const req = indexedDB.open('ThalamVaultDB_v1', 1);
+            req.onupgradeneeded = (e) => {
+                const db = e.target.result;
+                if (!db.objectStoreNames.contains('neurons')) {
+                    db.createObjectStore('neurons', { keyPath: 'id' });
+                }
+                if (!db.objectStoreNames.contains('meta')) {
+                    db.createObjectStore('meta', { keyPath: 'key' });
+                }
+            };
+            req.onsuccess = () => {
+                this.db = req.result;
+                resolve();
+            };
+            req.onerror = () => reject(req.error);
+        });
+    },
+    async getAllNeurons() {
+        return new Promise((resolve) => {
+            const tx = this.db.transaction('neurons', 'readonly');
+            const req = tx.objectStore('neurons').getAll();
+            req.onsuccess = () => resolve(req.result || []);
+            req.onerror = () => resolve([]);
+        });
+    },
+    async putNeuron(neuron) {
+        return new Promise((resolve, reject) => {
+            const tx = this.db.transaction('neurons', 'readwrite');
+            tx.objectStore('neurons').put(neuron);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+        });
+    },
+    async deleteNeuron(id) {
+        return new Promise((resolve, reject) => {
+            const tx = this.db.transaction('neurons', 'readwrite');
+            tx.objectStore('neurons').delete(id);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+        });
+    },
+    async getMeta(key) {
+        return new Promise((resolve) => {
+            const tx = this.db.transaction('meta', 'readonly');
+            const req = tx.objectStore('meta').get(key);
+            req.onsuccess = () => resolve(req.result ? req.result.value : null);
+            req.onerror = () => resolve(null);
+        });
+    },
+    async setMeta(key, value) {
+        return new Promise((resolve, reject) => {
+            const tx = this.db.transaction('meta', 'readwrite');
+            tx.objectStore('meta').put({ key, value });
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+        });
+    }
+};

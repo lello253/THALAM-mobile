@@ -471,6 +471,7 @@ export function createBoardController({
             const chunkPts = pts.slice(sliceStart, sliceEnd);
             const chunkPoly = buildStrokePolygon(chunkPts, {
                 size: stroke.size || 2.0,
+                scale: state.cam.zoom,
                 isHighlighter: false,
                 thinning: DEFAULT_PEN_THINNING,
                 velocityInfluence: DEFAULT_VELOCITY_INFLUENCE,
@@ -498,6 +499,7 @@ export function createBoardController({
 
         const tailPoly = buildStrokePolygon(tailPts, {
             size: stroke.size || 2.0,
+            scale: state.cam.zoom,
             isHighlighter: false,
             thinning: DEFAULT_PEN_THINNING,
             velocityInfluence: DEFAULT_VELOCITY_INFLUENCE,
@@ -970,6 +972,9 @@ export function createBoardController({
     }
 
     infCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    // Sblocco immediato dello stream touch su Chrome Android (elimina touch-slop / buffering compositor)
+    infCanvas.addEventListener('touchstart', (e) => { e.preventDefault(); }, { passive: false });
+    infCanvas.addEventListener('touchmove', (e) => { e.preventDefault(); }, { passive: false });
 
     infCanvas.addEventListener('pointerdown', (e) => {
         if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
@@ -1262,11 +1267,11 @@ export function createBoardController({
             return;
         }
 
-        // Scrittura attiva: alta sensibilità (0.22 / zoom) + rAF decoupled
+        // Scrittura attiva: massima sensibilità (0.1 / zoom) su tutti i coalescedEvents + rAF decoupled
         if (state.activeStroke && state.activeStrokePointerId === e.pointerId && !state.snappedCurrent) {
             const coalesced = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [e];
             const events = coalesced && coalesced.length > 0 ? coalesced : [e];
-            const minDist = 0.22 / state.cam.zoom;
+            const minDist = 0.1 / state.cam.zoom;
 
             for (const ev of events) {
                 const esx = ev.clientX - rect.left;
@@ -1443,6 +1448,20 @@ export function createBoardController({
         }
 
         if (state.activeStroke && state.activeStrokePointerId === e.pointerId) {
+            // Cattura l'estremità finale reale sull'evento pointerup (critico per tratti veloci/brevi)
+            if (e.type === 'pointerup' && !state.snappedCurrent) {
+                const pts = state.activeStroke.points;
+                const upWp = screenToWorld(sx, sy);
+                const lastPt = pts[pts.length - 1];
+                if (!lastPt || Math.hypot(upWp.x - lastPt.x, upWp.y - lastPt.y) >= 0.15 / state.cam.zoom) {
+                    pts.push({
+                        x: upWp.x,
+                        y: upWp.y,
+                        p: e.pointerType === 'pen' ? (e.pressure || (lastPt ? lastPt.p : 0.5)) : 0.5,
+                        t: e.timeStamp || performance.now()
+                    });
+                }
+            }
             commitActiveStroke();
         }
     }

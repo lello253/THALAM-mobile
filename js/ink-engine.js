@@ -26,7 +26,7 @@ function smoothstep(edge0, edge1, x) {
 }
 
 // ----------------------------------------------------------------------------
-// 1. FILTRO ADATTIVO ANTI-TREMOLIO (ONE EURO FILTER — TARATURA REATTIVA)
+// 1. FILTRO ADATTIVO ANTI-TREMOLIO (ONE EURO FILTER — ZERO COLD-START LAG)
 // ----------------------------------------------------------------------------
 export class OneEuroFilter {
     constructor(minCutoff = 3.2, beta = 0.03, dCutoff = 1.0) {
@@ -40,6 +40,7 @@ export class OneEuroFilter {
         this.xPrev = null;
         this.dxPrev = 0;
         this.tPrev = null;
+        this.hasVelocity = false;
     }
 
     _alpha(cutoff, dt) {
@@ -47,20 +48,36 @@ export class OneEuroFilter {
         return 1.0 / (1.0 + tau / dt);
     }
 
+    sync(x, tMs, dx = this.dxPrev) {
+        this.xPrev = x;
+        this.tPrev = tMs;
+        this.dxPrev = dx;
+        this.hasVelocity = true;
+    }
+
     filter(x, tMs) {
         if (this.xPrev === null || this.tPrev === null) {
             this.xPrev = x;
             this.dxPrev = 0;
             this.tPrev = tMs;
+            this.hasVelocity = false;
             return x;
         }
         const dt = Math.max(0.001, (tMs - this.tPrev) / 1000.0);
         this.tPrev = tMs;
 
         const dx = (x - this.xPrev) / dt;
-        const aD = this._alpha(this.dCutoff, dt);
-        const dxHat = aD * dx + (1.0 - aD) * this.dxPrev;
-        this.dxPrev = dxHat;
+        let dxHat;
+        if (!this.hasVelocity) {
+            // Primo movimento dopo reset: inizializza la derivata direttamente dal vettore reale
+            dxHat = dx;
+            this.dxPrev = dx;
+            this.hasVelocity = true;
+        } else {
+            const aD = this._alpha(this.dCutoff, dt);
+            dxHat = aD * dx + (1.0 - aD) * this.dxPrev;
+            this.dxPrev = dxHat;
+        }
 
         const cutoff = this.minCutoff + this.beta * Math.abs(dxHat);
         const aX = this._alpha(cutoff, dt);
@@ -74,6 +91,9 @@ export class OneEuroFilter2D {
     constructor(minCutoff = 3.2, beta = 0.03, dCutoff = 1.0) {
         this.fx = new OneEuroFilter(minCutoff, beta, dCutoff);
         this.fy = new OneEuroFilter(minCutoff, beta, dCutoff);
+        this.prevRawX = null;
+        this.prevRawY = null;
+        this.prevRawT = null;
     }
 
     configure(minCutoff, beta) {
@@ -86,13 +106,52 @@ export class OneEuroFilter2D {
     reset() {
         this.fx.reset();
         this.fy.reset();
+        this.prevRawX = null;
+        this.prevRawY = null;
+        this.prevRawT = null;
     }
 
     filter(x, y, tMs) {
-        return {
-            x: this.fx.filter(x, tMs),
-            y: this.fy.filter(y, tMs)
-        };
+        if (this.prevRawX === null || this.prevRawT === null) {
+            this.prevRawX = x;
+            this.prevRawY = y;
+            this.prevRawT = tMs;
+            return {
+                x: this.fx.filter(x, tMs),
+                y: this.fy.filter(y, tMs)
+            };
+        }
+
+        const dtMs = Math.max(1.0, tMs - this.prevRawT);
+        const distPx = Math.hypot(x - this.prevRawX, y - this.prevRawY);
+        const speedPxPerMs = distPx / dtMs;
+        const rawDx = ((x - this.prevRawX) / dtMs) * 1000.0;
+        const rawDy = ((y - this.prevRawY) / dtMs) * 1000.0;
+
+        this.prevRawX = x;
+        this.prevRawY = y;
+        this.prevRawT = tMs;
+
+        // Bypass progressivo su scrittura rapida (> 1.2 px/ms = 1:1 raw senza ritardo)
+        if (speedPxPerMs >= 1.2) {
+            this.fx.sync(x, tMs, rawDx);
+            this.fy.sync(y, tMs, rawDy);
+            return { x, y };
+        }
+
+        const filtX = this.fx.filter(x, tMs);
+        const filtY = this.fy.filter(y, tMs);
+
+        if (speedPxPerMs > 0.45) {
+            const rawBlend = smoothstep(0.45, 1.2, speedPxPerMs);
+            const outX = filtX + (x - filtX) * rawBlend;
+            const outY = filtY + (y - filtY) * rawBlend;
+            this.fx.sync(outX, tMs, this.fx.dxPrev);
+            this.fy.sync(outY, tMs, this.fy.dxPrev);
+            return { x: outX, y: outY };
+        }
+
+        return { x: filtX, y: filtY };
     }
 }
 
@@ -141,20 +200,24 @@ export function buildStrokePolygon(points, options = {}) {
     if (!points || points.length === 0) return null;
 
     const size = Math.max(0.5, options.size || 2.0);
+    const scale = options.scale || 1.0;
     const isHighlighter = Boolean(options.isHighlighter);
     const thinning = options.thinning !== undefined ? options.thinning : DEFAULT_PEN_THINNING;
     const velocityInfluence = options.velocityInfluence !== undefined ? options.velocityInfluence : DEFAULT_VELOCITY_INFLUENCE;
     const baseRadius = isHighlighter ? size * 1.7 : size * 0.5;
 
-    // Deduplica minima per stabilità delle normali senza perdere micro-curve
+    // Preserva sempre esattamente points[0] e points[points.length - 1]
     const clean = [points[0]];
-    const minEps = Math.max(0.05, baseRadius * 0.04);
+    const minEps = Math.max(0.02, baseRadius * 0.02);
     for (let i = 1; i < points.length; i++) {
         const prev = clean[clean.length - 1];
         const curr = points[i];
         const dist = Math.hypot(curr.x - prev.x, curr.y - prev.y);
-        if (dist >= minEps || i === points.length - 1) {
-            if (dist > 1e-4) clean.push(curr);
+        const isLast = i === points.length - 1;
+        if (isLast) {
+            if (dist > 1e-5) clean.push(curr);
+        } else if (dist >= minEps) {
+            clean.push(curr);
         }
     }
 
@@ -173,11 +236,15 @@ export function buildStrokePolygon(points, options = {}) {
     }
     const totalLen = cumLen[n - 1];
 
-    if (totalLen < 0.3) {
+    if (totalLen < 0.2) {
         return buildCirclePolygon(clean[0].x, clean[0].y, Math.max(0.65, baseRadius * 0.96));
     }
 
-    // Calcolo raggi controllati e naturali (evita assottigliamenti eccessivi con il dito)
+    // Disattiva il taper su tratti corti (< 7 punti o < 40px su schermo) per trattini nitidi e pieni
+    const totalScreenLen = totalLen * scale;
+    const isShortStroke = n < 7 || totalScreenLen < 40;
+
+    // Calcolo raggi controllati e naturali
     const radii = new Float64Array(n);
     if (isHighlighter) {
         radii.fill(baseRadius);
@@ -186,10 +253,14 @@ export function buildStrokePolygon(points, options = {}) {
         const kVel = velocityInfluence;
         const vMax = Math.max(2.4, size * 0.72);
         let emaVel = 0;
-        let prevR = baseRadius * 0.92;
+        let prevR = baseRadius * 0.94;
 
-        const taperStartLen = options.taperStart === false ? 0 : Math.min(totalLen * 0.28, Math.max(size * 1.8, 5));
-        const taperEndLen = options.taperEnd === false ? 0 : Math.min(totalLen * 0.30, Math.max(size * 2.1, 6));
+        const taperStartLen = (options.taperStart === false || isShortStroke)
+            ? 0
+            : Math.min(totalLen * 0.24, Math.max(size * 1.6, 4.5));
+        const taperEndLen = (options.taperEnd === false || isShortStroke)
+            ? 0
+            : Math.min(totalLen * 0.26, Math.max(size * 1.9, 5.5));
 
         for (let i = 0; i < n; i++) {
             const pt = clean[i];
@@ -212,7 +283,6 @@ export function buildStrokePolygon(points, options = {}) {
                 const pPen = Math.pow(clamp(pt.p, 0.05, 1.0), 0.85);
                 pEff = clamp(0.80 * pPen + 0.20 * vFactor, 0.16, 1.0);
             } else {
-                // Con dito/mouse: spessore stabile e morbido (range 0.80..1.0 prima del thinning)
                 pEff = clamp(0.32 + 0.68 * vFactor, 0.45, 1.0);
             }
 
@@ -222,14 +292,14 @@ export function buildStrokePolygon(points, options = {}) {
 
             let taper = 1.0;
             if (taperStartLen > 0 && cumLen[i] < taperStartLen) {
-                taper *= 0.42 + 0.58 * smoothstep(0, taperStartLen, cumLen[i]);
+                taper *= 0.50 + 0.50 * smoothstep(0, taperStartLen, cumLen[i]);
             }
             const distFromEnd = totalLen - cumLen[i];
             if (taperEndLen > 0 && distFromEnd < taperEndLen) {
-                taper *= 0.32 + 0.68 * smoothstep(0, taperEndLen, distFromEnd);
+                taper *= 0.42 + 0.58 * smoothstep(0, taperEndLen, distFromEnd);
             }
 
-            radii[i] = Math.max(baseRadius * 0.28, r * taper);
+            radii[i] = Math.max(baseRadius * 0.36, r * taper);
         }
     }
 
@@ -326,7 +396,7 @@ export function buildStrokePolygon(points, options = {}) {
 }
 
 // ----------------------------------------------------------------------------
-// 3B. RENDERER POLIGONO HELPER (PER CHUNK INCREMENTALI E TRATTI COMPLETI)
+// 3B. RENDERER POLIGONO HELPER (PRESERVA ESATTAMENTE LE ESTREMITÀ DEL TRATTO)
 // ----------------------------------------------------------------------------
 export function fillPolygonOnContext(ctx, poly, transformFn, color, alpha = 1.0, isSelected = false) {
     if (!poly || poly.length < 3) return;
@@ -335,19 +405,29 @@ export function fillPolygonOnContext(ctx, poly, transformFn, color, alpha = 1.0,
     ctx.globalAlpha = alpha;
 
     ctx.beginPath();
-    const first = transformFn(poly[0].x, poly[0].y);
-    const second = transformFn(poly[1].x, poly[1].y);
-    ctx.moveTo((first.x + second.x) * 0.5, (first.y + second.y) * 0.5);
-
     const len = poly.length;
-    let prev = second;
-    for (let i = 2; i <= len; i++) {
-        const curr = transformFn(poly[i % len].x, poly[i % len].y);
-        ctx.quadraticCurveTo(prev.x, prev.y, (prev.x + curr.x) * 0.5, (prev.y + curr.y) * 0.5);
-        prev = curr;
+    if (len <= 24) {
+        // Su tratti corti usa i vertici diretti (inclusi apici start/end cap) senza accorciamenti da midpoint
+        const p0 = transformFn(poly[0].x, poly[0].y);
+        ctx.moveTo(p0.x, p0.y);
+        for (let i = 1; i < len; i++) {
+            const p = transformFn(poly[i].x, poly[i].y);
+            ctx.lineTo(p.x, p.y);
+        }
+    } else {
+        const first = transformFn(poly[0].x, poly[0].y);
+        const second = transformFn(poly[1].x, poly[1].y);
+        ctx.moveTo((first.x + second.x) * 0.5, (first.y + second.y) * 0.5);
+
+        let prev = second;
+        for (let i = 2; i <= len; i++) {
+            const curr = transformFn(poly[i % len].x, poly[i % len].y);
+            ctx.quadraticCurveTo(prev.x, prev.y, (prev.x + curr.x) * 0.5, (prev.y + curr.y) * 0.5);
+            prev = curr;
+        }
+        const afterFirst = transformFn(poly[1].x, poly[1].y);
+        ctx.quadraticCurveTo(first.x, first.y, (first.x + afterFirst.x) * 0.5, (first.y + afterFirst.y) * 0.5);
     }
-    const afterFirst = transformFn(poly[1].x, poly[1].y);
-    ctx.quadraticCurveTo(first.x, first.y, (first.x + afterFirst.x) * 0.5, (first.y + afterFirst.y) * 0.5);
     ctx.closePath();
     ctx.fill();
 
@@ -420,6 +500,7 @@ export function renderStrokeToContext(ctx, stroke, transformFn, scale = 1, paper
         const ptsForPoly = hasPredicted ? basePts.concat(predictedPoints) : basePts;
         poly = buildStrokePolygon(ptsForPoly, {
             size: stroke.size || 2.0,
+            scale,
             isHighlighter: Boolean(stroke.isHighlighter),
             thinning: stroke.isHighlighter ? 0 : DEFAULT_PEN_THINNING,
             velocityInfluence: DEFAULT_VELOCITY_INFLUENCE,

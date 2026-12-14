@@ -1,5 +1,6 @@
 // ============================================================================
-// THALAM // MOTORE INCHIOSTRO POLIGONALE (PERFECT-FREEHAND PURO + ONE EURO FILTER)
+// THALAM // MOTORE INCHIOSTRO POLIGONALE ZERO-LATENCY
+//           (PERFECT-FREEHAND PURO + ONE EURO FILTER AD ALTA REATTIVITÀ)
 // ============================================================================
 
 const LEGACY_PDF_COLOR_MAP = {
@@ -12,6 +13,9 @@ const LEGACY_PDF_COLOR_MAP = {
     '#fb7185': '#be123c'
 };
 
+export const DEFAULT_PEN_THINNING = 0.34;
+export const DEFAULT_VELOCITY_INFLUENCE = 0.16;
+
 function clamp(v, min, max) {
     return v < min ? min : (v > max ? max : v);
 }
@@ -22,10 +26,10 @@ function smoothstep(edge0, edge1, x) {
 }
 
 // ----------------------------------------------------------------------------
-// 1. FILTRO ADATTIVO ANTI-TREMOLIO (ONE EURO FILTER)
+// 1. FILTRO ADATTIVO ANTI-TREMOLIO (ONE EURO FILTER — TARATURA REATTIVA)
 // ----------------------------------------------------------------------------
 export class OneEuroFilter {
-    constructor(minCutoff = 1.6, beta = 0.008, dCutoff = 1.0) {
+    constructor(minCutoff = 3.2, beta = 0.03, dCutoff = 1.0) {
         this.minCutoff = minCutoff;
         this.beta = beta;
         this.dCutoff = dCutoff;
@@ -67,7 +71,7 @@ export class OneEuroFilter {
 }
 
 export class OneEuroFilter2D {
-    constructor(minCutoff = 1.6, beta = 0.008, dCutoff = 1.0) {
+    constructor(minCutoff = 3.2, beta = 0.03, dCutoff = 1.0) {
         this.fx = new OneEuroFilter(minCutoff, beta, dCutoff);
         this.fy = new OneEuroFilter(minCutoff, beta, dCutoff);
     }
@@ -121,18 +125,16 @@ function buildCirclePolygon(cx, cy, r, steps = 12) {
 }
 
 function hasRealPenPressure(points) {
-    let sawNumeric = false;
     let firstP = null;
     for (let i = 0; i < points.length; i++) {
         const p = points[i].p;
         if (typeof p === 'number' && p > 0) {
-            sawNumeric = true;
             if (Math.abs(p - 0.5) > 0.008) return true;
             if (firstP === null) firstP = p;
             else if (Math.abs(p - firstP) > 0.005) return true;
         }
     }
-    return false && sawNumeric;
+    return false;
 }
 
 export function buildStrokePolygon(points, options = {}) {
@@ -140,12 +142,13 @@ export function buildStrokePolygon(points, options = {}) {
 
     const size = Math.max(0.5, options.size || 2.0);
     const isHighlighter = Boolean(options.isHighlighter);
-    const thinning = options.thinning !== undefined ? options.thinning : 0.55;
+    const thinning = options.thinning !== undefined ? options.thinning : DEFAULT_PEN_THINNING;
+    const velocityInfluence = options.velocityInfluence !== undefined ? options.velocityInfluence : DEFAULT_VELOCITY_INFLUENCE;
     const baseRadius = isHighlighter ? size * 1.7 : size * 0.5;
 
-    // Deduplica punti coincidenti per stabilità numerica delle normali
+    // Deduplica minima per stabilità delle normali senza perdere micro-curve
     const clean = [points[0]];
-    const minEps = Math.max(0.08, baseRadius * 0.06);
+    const minEps = Math.max(0.05, baseRadius * 0.04);
     for (let i = 1; i < points.length; i++) {
         const prev = clean[clean.length - 1];
         const curr = points[i];
@@ -156,7 +159,7 @@ export function buildStrokePolygon(points, options = {}) {
     }
 
     if (clean.length === 1) {
-        return buildCirclePolygon(clean[0].x, clean[0].y, Math.max(0.6, baseRadius * 0.95));
+        return buildCirclePolygon(clean[0].x, clean[0].y, Math.max(0.65, baseRadius * 0.96));
     }
 
     const n = clean.length;
@@ -170,23 +173,23 @@ export function buildStrokePolygon(points, options = {}) {
     }
     const totalLen = cumLen[n - 1];
 
-    if (totalLen < 0.35) {
-        return buildCirclePolygon(clean[0].x, clean[0].y, Math.max(0.6, baseRadius * 0.95));
+    if (totalLen < 0.3) {
+        return buildCirclePolygon(clean[0].x, clean[0].y, Math.max(0.65, baseRadius * 0.96));
     }
 
-    // Calcolo raggi per punto
+    // Calcolo raggi controllati e naturali (evita assottigliamenti eccessivi con il dito)
     const radii = new Float64Array(n);
     if (isHighlighter) {
         radii.fill(baseRadius);
     } else {
         const useRealP = !options.simulatePressure && hasRealPenPressure(clean);
-        const kVel = useRealP ? 0.28 : 0.48;
-        const vMax = Math.max(1.8, size * 0.55); // unità mondo per ms (o passo equivalente)
+        const kVel = velocityInfluence;
+        const vMax = Math.max(2.4, size * 0.72);
         let emaVel = 0;
-        let prevR = baseRadius * 0.85;
+        let prevR = baseRadius * 0.92;
 
-        const taperStartLen = options.taperStart === false ? 0 : Math.min(totalLen * 0.32, Math.max(size * 2.1, 6));
-        const taperEndLen = options.taperEnd === false ? 0 : Math.min(totalLen * 0.35, Math.max(size * 2.5, 8));
+        const taperStartLen = options.taperStart === false ? 0 : Math.min(totalLen * 0.28, Math.max(size * 1.8, 5));
+        const taperEndLen = options.taperEnd === false ? 0 : Math.min(totalLen * 0.30, Math.max(size * 2.1, 6));
 
         for (let i = 0; i < n; i++) {
             const pt = clean[i];
@@ -197,41 +200,40 @@ export function buildStrokePolygon(points, options = {}) {
                     const dt = Math.max(3, pt.t - prev.t);
                     vInst = segLen[i] / dt;
                 } else {
-                    // Fallback per tratti legacy (solo x,y): assume ~12ms per campione
                     vInst = segLen[i] / 12.0;
                 }
             }
-            emaVel = i === 0 ? 0 : (emaVel * 0.72 + vInst * 0.28);
+            emaVel = i === 0 ? 0 : (emaVel * 0.74 + vInst * 0.26);
             const vNorm = clamp(emaVel / vMax, 0, 1);
             const vFactor = 1.0 - kVel * vNorm;
 
             let pEff;
             if (useRealP && typeof pt.p === 'number' && pt.p > 0) {
-                const pPen = Math.pow(clamp(pt.p, 0.03, 1.0), 0.85);
-                pEff = clamp(0.72 * pPen + 0.28 * vFactor, 0.08, 1.0);
+                const pPen = Math.pow(clamp(pt.p, 0.05, 1.0), 0.85);
+                pEff = clamp(0.80 * pPen + 0.20 * vFactor, 0.16, 1.0);
             } else {
-                pEff = clamp(0.24 + 0.76 * vFactor, 0.14, 1.0);
+                // Con dito/mouse: spessore stabile e morbido (range 0.80..1.0 prima del thinning)
+                pEff = clamp(0.32 + 0.68 * vFactor, 0.45, 1.0);
             }
 
-            let r = baseRadius * ((1.0 - thinning) + thinning * (0.35 + 1.15 * pEff));
-            r = i === 0 ? r : (prevR * 0.35 + r * 0.65);
+            let r = baseRadius * ((1.0 - thinning) + thinning * (0.50 + 0.82 * pEff));
+            r = i === 0 ? r : (prevR * 0.34 + r * 0.66);
             prevR = r;
 
-            // Affusolamento punte iniziale e finale
             let taper = 1.0;
             if (taperStartLen > 0 && cumLen[i] < taperStartLen) {
-                taper *= 0.32 + 0.68 * smoothstep(0, taperStartLen, cumLen[i]);
+                taper *= 0.42 + 0.58 * smoothstep(0, taperStartLen, cumLen[i]);
             }
             const distFromEnd = totalLen - cumLen[i];
             if (taperEndLen > 0 && distFromEnd < taperEndLen) {
-                taper *= 0.22 + 0.78 * smoothstep(0, taperEndLen, distFromEnd);
+                taper *= 0.32 + 0.68 * smoothstep(0, taperEndLen, distFromEnd);
             }
 
-            radii[i] = Math.max(baseRadius * 0.16, r * taper);
+            radii[i] = Math.max(baseRadius * 0.28, r * taper);
         }
     }
 
-    // Calcolo tangenti smussate e offset sinistro/destro
+    // Tangenti smussate e contorni sinistro/destro
     const leftPts = [];
     const rightPts = [];
     let prevTx = 1;
@@ -256,7 +258,7 @@ export function buildStrokePolygon(points, options = {}) {
             dy = dy1 / l1 + dy2 / l2;
         }
 
-        let len = Math.hypot(dx, dy);
+        const len = Math.hypot(dx, dy);
         let tx, ty;
         if (len < 1e-5) {
             tx = prevTx;
@@ -266,7 +268,6 @@ export function buildStrokePolygon(points, options = {}) {
             ty = dy / len;
         }
 
-        // Protezione da inversioni brusche (< 45°) per evitare auto-intersezioni
         if (i > 0 && (tx * prevTx + ty * prevTy) < -0.5) {
             const rCorner = radii[i];
             const midAngle = Math.atan2(prevTy, prevTx);
@@ -288,7 +289,7 @@ export function buildStrokePolygon(points, options = {}) {
         rightPts.push({ x: clean[i].x - nx * r, y: clean[i].y - ny * r });
     }
 
-    // Semicerchio finale (end cap)
+    // Semicerchi finale e iniziale
     const endCap = [];
     const lastPt = clean[n - 1];
     const lastR = radii[n - 1];
@@ -302,7 +303,6 @@ export function buildStrokePolygon(points, options = {}) {
         });
     }
 
-    // Semicerchio iniziale (start cap)
     const startCap = [];
     const firstPt = clean[0];
     const firstR = radii[0];
@@ -315,7 +315,6 @@ export function buildStrokePolygon(points, options = {}) {
         });
     }
 
-    // Unione contorno chiuso: left -> endCap -> reverse(right) -> startCap
     const outline = new Array(leftPts.length + endCap.length + rightPts.length + startCap.length);
     let k = 0;
     for (let i = 0; i < leftPts.length; i++) outline[k++] = leftPts[i];
@@ -324,6 +323,41 @@ export function buildStrokePolygon(points, options = {}) {
     for (let i = 0; i < startCap.length; i++) outline[k++] = startCap[i];
 
     return outline;
+}
+
+// ----------------------------------------------------------------------------
+// 3B. RENDERER POLIGONO HELPER (PER CHUNK INCREMENTALI E TRATTI COMPLETI)
+// ----------------------------------------------------------------------------
+export function fillPolygonOnContext(ctx, poly, transformFn, color, alpha = 1.0, isSelected = false) {
+    if (!poly || poly.length < 3) return;
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.globalAlpha = alpha;
+
+    ctx.beginPath();
+    const first = transformFn(poly[0].x, poly[0].y);
+    const second = transformFn(poly[1].x, poly[1].y);
+    ctx.moveTo((first.x + second.x) * 0.5, (first.y + second.y) * 0.5);
+
+    const len = poly.length;
+    let prev = second;
+    for (let i = 2; i <= len; i++) {
+        const curr = transformFn(poly[i % len].x, poly[i % len].y);
+        ctx.quadraticCurveTo(prev.x, prev.y, (prev.x + curr.x) * 0.5, (prev.y + curr.y) * 0.5);
+        prev = curr;
+    }
+    const afterFirst = transformFn(poly[1].x, poly[1].y);
+    ctx.quadraticCurveTo(first.x, first.y, (first.x + afterFirst.x) * 0.5, (first.y + afterFirst.y) * 0.5);
+    ctx.closePath();
+    ctx.fill();
+
+    if (isSelected) {
+        ctx.globalAlpha = 0.85;
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+    }
+    ctx.restore();
 }
 
 export function invalidateStrokeCache(stroke) {
@@ -344,10 +378,9 @@ export function renderStrokeToContext(ctx, stroke, transformFn, scale = 1, paper
     const predictedPoints = options.predictedPoints;
     const color = resolveInkColor(stroke.color, paperTheme, forPdf);
 
-    ctx.save();
-
-    // Forme raddrizzate con Hold-to-Snap -> rendering vettoriale uniforme e preciso
+    // Forme raddrizzate con Hold-to-Snap -> vettoriale uniforme nitido
     if (stroke.isSnapped) {
+        ctx.save();
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
         ctx.strokeStyle = color;
@@ -377,7 +410,6 @@ export function renderStrokeToContext(ctx, stroke, transformFn, scale = 1, paper
         return;
     }
 
-    // Tratti a mano libera -> poligono pieno (ctx.fill)
     let poly = null;
     const hasPredicted = Array.isArray(predictedPoints) && predictedPoints.length > 0;
     const useCache = options.useCache !== false && !hasPredicted;
@@ -389,12 +421,12 @@ export function renderStrokeToContext(ctx, stroke, transformFn, scale = 1, paper
         poly = buildStrokePolygon(ptsForPoly, {
             size: stroke.size || 2.0,
             isHighlighter: Boolean(stroke.isHighlighter),
-            thinning: stroke.isHighlighter ? 0 : 0.56,
-            taperStart: !stroke.isHighlighter,
-            taperEnd: !stroke.isHighlighter
+            thinning: stroke.isHighlighter ? 0 : DEFAULT_PEN_THINNING,
+            velocityInfluence: DEFAULT_VELOCITY_INFLUENCE,
+            taperStart: options.taperStart !== undefined ? options.taperStart : !stroke.isHighlighter,
+            taperEnd: options.taperEnd !== undefined ? options.taperEnd : !stroke.isHighlighter
         });
         if (useCache && poly) {
-            // Proprietà non-enumerabile così JSON.stringify / IndexedDB non la salva mai!
             Object.defineProperty(stroke, '_polyCache', {
                 value: poly,
                 configurable: true,
@@ -404,39 +436,7 @@ export function renderStrokeToContext(ctx, stroke, transformFn, scale = 1, paper
         }
     }
 
-    if (!poly || poly.length < 3) {
-        ctx.restore();
-        return;
-    }
-
-    ctx.fillStyle = color;
-    ctx.globalAlpha = stroke.isHighlighter ? 0.34 : 1.0;
-
-    ctx.beginPath();
-    const first = transformFn(poly[0].x, poly[0].y);
-    const second = transformFn(poly[1].x, poly[1].y);
-    ctx.moveTo((first.x + second.x) * 0.5, (first.y + second.y) * 0.5);
-
-    const len = poly.length;
-    let prev = second;
-    for (let i = 2; i <= len; i++) {
-        const curr = transformFn(poly[i % len].x, poly[i % len].y);
-        ctx.quadraticCurveTo(prev.x, prev.y, (prev.x + curr.x) * 0.5, (prev.y + curr.y) * 0.5);
-        prev = curr;
-    }
-    const afterFirst = transformFn(poly[1].x, poly[1].y);
-    ctx.quadraticCurveTo(first.x, first.y, (first.x + afterFirst.x) * 0.5, (first.y + afterFirst.y) * 0.5);
-    ctx.closePath();
-    ctx.fill();
-
-    if (isSelected) {
-        ctx.globalAlpha = 0.8;
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 1.6;
-        ctx.stroke();
-    }
-
-    ctx.restore();
+    fillPolygonOnContext(ctx, poly, transformFn, color, stroke.isHighlighter ? 0.34 : 1.0, isSelected);
 }
 
 // ----------------------------------------------------------------------------

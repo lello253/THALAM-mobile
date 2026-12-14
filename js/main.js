@@ -129,22 +129,18 @@ function setZenMode(forceState) {
     }
 }
 
-function updateEdgeTabUI() {
-    const mem = backendNeurons.find((n) => n.id === appState.activeNeuronId);
-    const titleEl = document.getElementById('edge-tab-title');
-    const dotEl = document.getElementById('edge-tab-dot');
-    if (!titleEl || !dotEl) return;
+const ICON_PEN_ONLY_SVG = `<svg class="thalam-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19 19 12 22 15 15 22 12 19z"/><path d="M18 13 16.5 5.5 2 2 5.5 16.5 13 18l5-5z"/><path d="m2 2 7.586 7.586"/><circle cx="11" cy="11" r="2"/></svg>`;
+const ICON_PEN_TOUCH_SVG = `<svg class="thalam-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-4 0"/><path d="M14 10V4a2 2 0 0 0-4 0v2"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>`;
+const ICON_BOLT_XS = `<svg style="width:12px;height:12px;flex-shrink:0;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>`;
+const ICON_PEN_XS = `<svg style="width:11px;height:11px;flex-shrink:0;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19 19 12 22 15 15 22 12 19z"/><path d="M18 13 16.5 5.5 2 2 5.5 16.5 13 18l5-5z"/></svg>`;
 
-    if (mem) {
-        const clean = String(mem.title || 'Lavagna').replace(/_/g, ' ');
-        const lCfg = getLobeStyle(mem.lobe);
-        const hex = lCfg ? lCfg.hex : 'var(--accent-primary)';
-        titleEl.textContent = clean;
-        dotEl.style.background = hex;
-        dotEl.style.boxShadow = `0 0 8px ${hex}`;
-    } else {
-        titleEl.textContent = 'Lavagna';
-    }
+function updateEdgeTabUI() {
+    const tab = document.getElementById('board-edge-tab');
+    if (!tab) return;
+    const mem = backendNeurons.find((n) => n.id === appState.activeNeuronId);
+    const label = mem ? `Apri lavagna: ${String(mem.title || 'Lavagna').replace(/_/g, ' ')}` : 'Apri lavagna attiva';
+    tab.title = label;
+    tab.setAttribute('aria-label', label);
 }
 
 function setDockSide(side, persist = true) {
@@ -154,7 +150,7 @@ function setDockSide(side, persist = true) {
     if (viewBoard) viewBoard.dataset.dockSide = next;
     if (persist) {
         persistBoardPrefs();
-        showToast(next === 'left' ? '⇄ Dock spostata a sinistra (mancini)' : '⇄ Dock spostata a destra (destrorsi)');
+        showToast(next === 'left' ? 'Dock spostata a sinistra (mancini)' : 'Dock spostata a destra (destrorsi)');
     }
 }
 
@@ -166,7 +162,7 @@ function updateInputModeUI() {
 
     const isPenOnly = appState.inputMode === 'pen-only';
     btn.classList.toggle('is-active', isPenOnly);
-    icon.textContent = isPenOnly ? '✒️' : '👆';
+    icon.innerHTML = isPenOnly ? ICON_PEN_ONLY_SVG : ICON_PEN_TOUCH_SVG;
     badge.textContent = isPenOnly ? 'PEN' : 'ALL';
     btn.title = isPenOnly
         ? 'Palm Rejection ATTIVO: Solo Penna scrive, dita fanno Pan/Zoom'
@@ -180,8 +176,8 @@ function setInputMode(mode, persist = true) {
     if (persist) {
         persistBoardPrefs();
         showToast(appState.inputMode === 'pen-only'
-            ? '✒️ Solo Penna attivo (dita = Pan & Zoom)'
-            : '👆 Modalità Penna + Dita attiva');
+            ? 'Solo Penna attivo (dita = Pan & Zoom)'
+            : 'Modalità Penna + Dita attiva');
     }
 }
 
@@ -204,7 +200,7 @@ function setPaperTheme(themeKey, persist = true) {
     updatePaperThemeUI();
     if (persist) {
         persistBoardPrefs();
-        showToast(`🗒️ Sfondo: ${PAPER_THEMES[themeKey].name}`);
+        showToast(`Sfondo: ${PAPER_THEMES[themeKey].name}`);
     }
 }
 
@@ -580,7 +576,7 @@ function renderCortexLanes() {
                     <div class="flex items-start justify-between gap-1-5">
                         <h4 class="text-xs font-semibold text-white truncate">${escapeHTML(cleanTitle)}</h4>
                         <div class="flex items-center gap-1 flex-shrink-0">
-                            <span class="text-9 font-mono-code px-1-5 py-0-5 rounded bg-glass-10 text-slate-300">${strokeCount}✒️</span>
+                            <span class="text-9 font-mono-code px-1-5 py-0-5 rounded bg-glass-10 text-slate-300 flex items-center gap-1">${strokeCount}${ICON_PEN_XS}</span>
                             <button type="button" class="delete-card-btn opacity-70 transition px-1-5 py-0-5 rounded bg-glass-5 hover-del text-slate-400 text-9 font-mono-code cursor-pointer" title="Elimina lavagna">✕</button>
                         </div>
                     </div>
@@ -882,8 +878,8 @@ async function syncWikiLinksFromCards(mem) {
 function scheduleCurrentBoardSave() {
     const pill = document.getElementById('save-status-pill');
     if (pill) {
-        pill.textContent = '⏳';
-        pill.className = 'px-2 py-1 rounded-xl bg-glass-4 text-10 font-mono-code text-amber-300 flex-shrink-0';
+        pill.textContent = '…';
+        pill.className = 'px-2 py-1 rounded-xl bg-glass-4 text-11 font-mono-code text-amber-300 flex-shrink-0';
     }
     clearTimeout(saveTimer);
     saveTimer = setTimeout(async () => {
@@ -905,7 +901,7 @@ function scheduleCurrentBoardSave() {
 
         if (pill) {
             pill.textContent = '✓';
-            pill.className = 'px-2 py-1 rounded-xl bg-glass-4 text-10 font-mono-code text-emerald-300 flex-shrink-0';
+            pill.className = 'px-2 py-1 rounded-xl bg-glass-4 text-11 font-mono-code text-emerald-300 flex-shrink-0';
         }
     }, 350);
 }
@@ -947,7 +943,7 @@ function renderAttachmentsBar() {
         return `
             <span class="text-10 font-mono-code px-2 py-0-5 rounded-lg bg-sky-tint-15 border-sky-30 text-sky-100 flex items-center gap-1-5">
                 <span class="w-1-5 h-1-5 rounded-full flex-shrink-0" style="background:${dotColor};"></span>
-                <button type="button" data-jump-neuron="${lid}" class="cursor-pointer hover-white">⚡ ${escapeHTML(cleanName)}</button>
+                <button type="button" data-jump-neuron="${lid}" class="cursor-pointer hover-white flex items-center gap-1">${ICON_BOLT_XS}<span>${escapeHTML(cleanName)}</span></button>
                 <button type="button" data-unlink-neuron="${lid}" class="ml-0-5 text-sky-300 hover-del cursor-pointer" title="Scollega">✕</button>
             </span>
         `;
@@ -1810,7 +1806,7 @@ async function bootstrap() {
                 wx: -135,
                 wy: -70,
                 width: 270,
-                text: 'Lavagna infinita pronta.\n• Disegna a mano libera con tratto fluido a pressione/velocità o tieni fermo per raddrizzare forme\n• Tocca 🗒️ per cambiare sfondo (Carta Bianca, Avorio, Ardesia, Ossidiana)\n• Attiva Solo Penna (✒️) per il Palm Rejection e doppio tap 2/3 dita per Undo/Redo'
+                text: 'Lavagna infinita pronta.\n• Disegna a mano libera con tratto reattivo a pressione/velocità o tieni fermo per raddrizzare forme\n• Cambia sfondo foglio dalla barra laterale (Ossidiana, Carta Bianca, Avorio, Ardesia)\n• Attiva Solo Penna per il Palm Rejection; doppio tap a 2/3 dita per Undo/Redo'
             }],
             viewport: { x: 0, y: 0, zoom: 1.0 }
         };

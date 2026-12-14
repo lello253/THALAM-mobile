@@ -1,11 +1,15 @@
 // ============================================================================
-// THALAM // CONTROLLER LAVAGNA INFINITA (DUAL-CANVAS, PALM REJECTION, LAZO,
-//           UNDO/REDO, SCHEDE TESTO, IMMAGINI & COLOR PICKER HSV)
+// THALAM // CONTROLLER LAVAGNA INFINITA (ZERO-LATENCY rAF INK ENGINE,
+//           PALM REJECTION, LAZO, UNDO/REDO, SBLOCCO IMMAGINI & HSV PICKER)
 // ============================================================================
 
 import { PAPER_THEMES, DEFAULT_PALETTE, escapeHTML } from './db.js';
 import {
     OneEuroFilter2D,
+    DEFAULT_PEN_THINNING,
+    DEFAULT_VELOCITY_INFLUENCE,
+    buildStrokePolygon,
+    fillPolygonOnContext,
     renderStrokeToContext,
     resolveInkColor,
     recognizeAndSnapShape,
@@ -18,6 +22,14 @@ import {
 const MAX_BOARD_ZOOM = 10.0; // 1000%
 const MIN_BOARD_ZOOM = 0.25; // 25%
 const MAX_HISTORY = 60;
+const LONG_STROKE_THRESHOLD = 90;
+const LONG_STROKE_TAIL_WINDOW = 28;
+const IMAGE_LONG_PRESS_MS = 420;
+
+const ICON_GRIP_SVG = `<svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="6" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="18" r="1"/></svg>`;
+const ICON_CHECK_SVG = `<svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>`;
+const ICON_CLOSE_SVG = `<svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>`;
+const ICON_RESIZE_SVG = `<svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 9 9 15"/><path d="M21 15v6h-6"/><path d="M21 21 14 14"/></svg>`;
 
 // ----------------------------------------------------------------------------
 // HELPER CONVERSIONE COLORE HSV <-> HEX
@@ -126,7 +138,7 @@ export function createBoardController({
 }) {
     const infCtx = infCanvas.getContext('2d', { alpha: true });
 
-    // Feature detection per bassa latenza { desynchronized: true } sul canvas live
+    // Feature detection bassa latenza { desynchronized: true } sul canvas live
     let liveCtx = null;
     try {
         liveCtx = liveCanvas.getContext('2d', { alpha: true, desynchronized: true });
@@ -137,18 +149,29 @@ export function createBoardController({
         liveCtx = liveCanvas.getContext('2d', { alpha: true });
     }
 
+    // Buffer offscreen per consolidamento incrementale tratti lunghi (> 90 punti)
+    const bakedLiveCanvas = document.createElement('canvas');
+    const bakedLiveCtx = bakedLiveCanvas.getContext('2d', { alpha: true });
+    let liveBakedUpToIdx = 0;
+
+    // Scheduler rAF decoupled per il layer live
+    let liveRafId = null;
+    let pendingPredictedPoints = null;
+
     let infW = 0;
     let infH = 0;
+    let currentDpr = 1;
 
-    const filter2D = new OneEuroFilter2D(1.6, 0.008, 1.0);
+    // Filtro One Euro tarato per reattività immediata (minCutoff = 3.2, beta = 0.03)
+    const filter2D = new OneEuroFilter2D(3.2, 0.03, 1.0);
 
     const state = {
         cam: { x: 0, y: 0, zoom: 1.0 },
-        tool: 'pen', // 'pen' | 'highlighter' | 'eraser' | 'lasso' | 'pan'
+        tool: 'pen',
         color: 'ink-auto',
         size: 2.4,
         paperTheme: 'obsidian',
-        inputMode: 'pen-touch', // 'pen-only' | 'pen-touch'
+        inputMode: 'pen-touch',
         gridStyle: 'dots',
         snapDelayMs: 450,
         customPalette: [...DEFAULT_PALETTE],
@@ -166,8 +189,8 @@ export function createBoardController({
         eraserSessionRemoved: [],
         eraserCursorScreen: null,
 
-        // Pointer tracking (touch/mouse/pen)
-        pointers: new Map(), // pointerId -> { x, y, type }
+        // Pointer tracking
+        pointers: new Map(),
         lastPinchDist: null,
         lastPanCenter: null,
         singleTouchPanId: null,
@@ -184,13 +207,27 @@ export function createBoardController({
             lastTapTime: 0
         },
 
+        // Sblocco diretto immagini bloccate (doppio tap / pressione prolungata 420ms)
+        imgUnlock: {
+            timer: null,
+            pointerId: null,
+            imgId: null,
+            startX: 0,
+            startY: 0,
+            moved: false,
+            lastTapImgId: null,
+            lastTapTime: 0,
+            lastTapX: 0,
+            lastTapY: 0
+        },
+
         // Strumento Lazo
         lasso: {
             drawing: false,
             path: [],
             selectedIndices: [],
             bbox: null,
-            dragMode: null, // 'move' | 'resize-nw' | 'resize-ne' | 'resize-sw' | 'resize-se'
+            dragMode: null,
             dragStartWorld: null,
             origBbox: null,
             beforeSnapshots: null
@@ -204,7 +241,7 @@ export function createBoardController({
     // Stato Color Picker HSV
     const hsv = { h: 199, s: 0.50, v: 0.99 };
     let hsvDragging = false;
-    let hsvTarget = 'pen'; // 'pen' | 'lasso'
+    let hsvTarget = 'pen';
 
     // Stato drag immagini & schede testo
     let activeImageInteraction = null;
@@ -250,9 +287,7 @@ export function createBoardController({
 
     function pushHistory(cmd) {
         state.undoStack.push(cmd);
-        if (state.undoStack.length > MAX_HISTORY) {
-            state.undoStack.shift();
-        }
+        if (state.undoStack.length > MAX_HISTORY) state.undoStack.shift();
         state.redoStack = [];
         emitHistory();
     }
@@ -387,27 +422,99 @@ export function createBoardController({
     }
 
     // ------------------------------------------------------------------------
-    // RENDERING CANVAS STATICO & CANVAS LIVE
+    // RENDERING LIVE INCREMENTALE DECOUPLED (rAF) & CANVAS STATICO
     // ------------------------------------------------------------------------
+    function resetBakedLiveBuffer() {
+        liveBakedUpToIdx = 0;
+        if (infW > 0 && infH > 0) {
+            bakedLiveCtx.clearRect(0, 0, infW, infH);
+        }
+    }
+
     function clearLiveCanvas() {
+        if (liveRafId !== null) {
+            cancelAnimationFrame(liveRafId);
+            liveRafId = null;
+        }
+        pendingPredictedPoints = null;
         liveCtx.clearRect(0, 0, infW, infH);
     }
 
-    function renderLiveOverlay(predictedPoints = null) {
-        clearLiveCanvas();
+    function renderActiveStrokeIncremental(predictedPoints) {
+        const stroke = state.activeStroke;
+        if (!stroke || !stroke.points || stroke.points.length === 0) return;
 
-        if (state.activeStroke) {
+        const pts = stroke.points;
+        const canIncrementalBake = !stroke.isHighlighter && !stroke.isSnapped && pts.length > LONG_STROKE_THRESHOLD;
+
+        if (!canIncrementalBake) {
+            if (liveBakedUpToIdx > 0) resetBakedLiveBuffer();
             renderStrokeToContext(
                 liveCtx,
-                state.activeStroke,
+                stroke,
                 worldToScreen,
                 state.cam.zoom,
                 state.paperTheme,
                 { predictedPoints, useCache: false }
             );
+            return;
         }
 
-        // Anello gomma quando si cancella con gomma o tasto pennino
+        // Consolidamento incrementale per tratti lunghi (> 90 punti):
+        // calcola e fissa i segmenti stabili sul buffer offscreen una sola volta
+        const color = resolveInkColor(stroke.color, state.paperTheme, false);
+        const targetBakeEnd = pts.length - LONG_STROKE_TAIL_WINDOW;
+
+        if (targetBakeEnd - liveBakedUpToIdx >= 24) {
+            const sliceStart = Math.max(0, liveBakedUpToIdx - 3);
+            const sliceEnd = targetBakeEnd + 2;
+            const chunkPts = pts.slice(sliceStart, sliceEnd);
+            const chunkPoly = buildStrokePolygon(chunkPts, {
+                size: stroke.size || 2.0,
+                isHighlighter: false,
+                thinning: DEFAULT_PEN_THINNING,
+                velocityInfluence: DEFAULT_VELOCITY_INFLUENCE,
+                taperStart: liveBakedUpToIdx === 0,
+                taperEnd: false
+            });
+            fillPolygonOnContext(bakedLiveCtx, chunkPoly, worldToScreen, color, 1.0, false);
+            liveBakedUpToIdx = targetBakeEnd;
+        }
+
+        // 1. Copia istantanea GPU O(1) dei segmenti consolidati
+        if (liveBakedUpToIdx > 0) {
+            liveCtx.save();
+            liveCtx.setTransform(1, 0, 0, 1, 0, 0);
+            liveCtx.drawImage(bakedLiveCanvas, 0, 0);
+            liveCtx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
+            liveCtx.restore();
+        }
+
+        // 2. Ricalcolo poligonale SOLO sulla finestra attiva finale (+ punti predetti)
+        const tailStart = Math.max(0, liveBakedUpToIdx - 3);
+        const tailPts = predictedPoints && predictedPoints.length > 0
+            ? pts.slice(tailStart).concat(predictedPoints)
+            : pts.slice(tailStart);
+
+        const tailPoly = buildStrokePolygon(tailPts, {
+            size: stroke.size || 2.0,
+            isHighlighter: false,
+            thinning: DEFAULT_PEN_THINNING,
+            velocityInfluence: DEFAULT_VELOCITY_INFLUENCE,
+            taperStart: liveBakedUpToIdx === 0,
+            taperEnd: true
+        });
+        fillPolygonOnContext(liveCtx, tailPoly, worldToScreen, color, 1.0, false);
+    }
+
+    function renderLiveOverlayNow(predictedPoints = null) {
+        liveCtx.clearRect(0, 0, infW, infH);
+
+        if (state.activeStroke) {
+            renderActiveStrokeIncremental(predictedPoints);
+        }
+
+        // Anello gomma
         if (state.eraserCursorScreen && (state.tool === 'eraser' || state.tempEraserActive)) {
             const paperCfg = PAPER_THEMES[state.paperTheme] || PAPER_THEMES.obsidian;
             liveCtx.save();
@@ -463,7 +570,6 @@ export function createBoardController({
             liveCtx.strokeRect(tl.x, tl.y, bw, bh);
             liveCtx.setLineDash([]);
 
-            // 4 maniglie d'angolo per ridimensionamento
             const corners = [
                 { x: tl.x, y: tl.y },
                 { x: br.x, y: tl.y },
@@ -482,6 +588,17 @@ export function createBoardController({
             liveCtx.restore();
             positionLassoActionBar(tl, br);
         }
+    }
+
+    function scheduleLiveRender(predictedPoints = null) {
+        pendingPredictedPoints = predictedPoints;
+        if (liveRafId !== null) return;
+        liveRafId = requestAnimationFrame(() => {
+            liveRafId = null;
+            const pred = pendingPredictedPoints;
+            pendingPredictedPoints = null;
+            renderLiveOverlayNow(pred);
+        });
     }
 
     function renderInfiniteBoard() {
@@ -562,7 +679,7 @@ export function createBoardController({
         updateSpatialCardsTransform();
 
         if (state.lasso.selectedIndices.length > 0 || state.activeStroke) {
-            renderLiveOverlay();
+            renderLiveOverlayNow();
         }
 
         if (zoomHudEl) {
@@ -576,15 +693,23 @@ export function createBoardController({
         if (rect.width <= 0 || rect.height <= 0) return;
         infW = rect.width;
         infH = rect.height;
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        currentDpr = Math.min(window.devicePixelRatio || 1, 2);
 
-        infCanvas.width = Math.floor(infW * dpr);
-        infCanvas.height = Math.floor(infH * dpr);
-        infCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const pixW = Math.floor(infW * currentDpr);
+        const pixH = Math.floor(infH * currentDpr);
 
-        liveCanvas.width = Math.floor(infW * dpr);
-        liveCanvas.height = Math.floor(infH * dpr);
-        liveCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        infCanvas.width = pixW;
+        infCanvas.height = pixH;
+        infCtx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
+
+        liveCanvas.width = pixW;
+        liveCanvas.height = pixH;
+        liveCtx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
+
+        bakedLiveCanvas.width = pixW;
+        bakedLiveCanvas.height = pixH;
+        bakedLiveCtx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
+        liveBakedUpToIdx = 0;
 
         renderInfiniteBoard();
     }
@@ -604,9 +729,7 @@ export function createBoardController({
                 removedAny = true;
             }
         }
-        if (removedAny) {
-            renderInfiniteBoard();
-        }
+        if (removedAny) renderInfiniteBoard();
     }
 
     function flushEraserSession() {
@@ -618,6 +741,32 @@ export function createBoardController({
             state.eraserSessionRemoved = [];
             if (onScheduleSave) onScheduleSave();
         }
+    }
+
+    // ------------------------------------------------------------------------
+    // SBLOCCO DIRETTO IMMAGINI BLOCCATE (DOPPIO TAP / PRESSIONE PROLUNGATA 420ms)
+    // ------------------------------------------------------------------------
+    function findImageAtWorldPoint(wx, wy) {
+        for (let i = state.images.length - 1; i >= 0; i--) {
+            const img = state.images[i];
+            if (wx >= img.wx && wx <= img.wx + img.width && wy >= img.wy && wy <= img.wy + img.height) {
+                return img;
+            }
+        }
+        return null;
+    }
+
+    function canDirectUnlockImage(e) {
+        if (state.imageEditMode || state.images.length === 0) return false;
+        if (state.tool === 'pan' || state.tool === 'lasso') return true;
+        if (e.pointerType === 'touch' && state.inputMode === 'pen-only') return true;
+        return false;
+    }
+
+    function cancelImageLongPress() {
+        clearTimeout(state.imgUnlock.timer);
+        state.imgUnlock.timer = null;
+        state.imgUnlock.pointerId = null;
     }
 
     // ------------------------------------------------------------------------
@@ -655,8 +804,8 @@ export function createBoardController({
         let left = (tl.x + br.x) * 0.5 - barW * 0.5;
         left = Math.max(12, Math.min(infW - barW - 12, left));
         let top = tl.y - barH - 12;
-        if (top < 64) top = br.y + 12;
-        if (top + barH > infH - 16) top = Math.max(64, infH - barH - 16);
+        if (top < 68) top = br.y + 12;
+        if (top + barH > infH - 16) top = Math.max(68, infH - barH - 16);
         lassoActionBar.style.left = `${left}px`;
         lassoActionBar.style.top = `${top}px`;
     }
@@ -727,14 +876,13 @@ export function createBoardController({
         state.lasso.selectedIndices = selected;
         if (selected.length === 0) {
             clearLassoSelection(true);
-            if (onToast) onToast('Nessun tratto nel lazo');
             return;
         }
 
         computeLassoBbox();
         renderInfiniteBoard();
-        renderLiveOverlay();
-        if (onToast) onToast(`✦ ${selected.length} ${selected.length === 1 ? 'tratto selezionato' : 'tratti selezionati'}`);
+        renderLiveOverlayNow();
+        if (onToast) onToast(`${selected.length} ${selected.length === 1 ? 'tratto selezionato' : 'tratti selezionati'}`);
     }
 
     function recolorLassoSelection(newColor) {
@@ -775,7 +923,7 @@ export function createBoardController({
             computeLassoBbox();
             renderInfiniteBoard();
             if (onScheduleSave) onScheduleSave();
-            if (onToast) onToast(`✦ Duplicati ${added.length} tratti`);
+            if (onToast) onToast(`Duplicati ${added.length} tratti`);
         }
     }
 
@@ -793,12 +941,12 @@ export function createBoardController({
             pushHistory({ type: 'lasso_delete', entries });
             clearLassoSelection(true);
             if (onScheduleSave) onScheduleSave();
-            if (onToast) onToast('🗑 Selezione eliminata');
+            if (onToast) onToast('Selezione eliminata');
         }
     }
 
     // ------------------------------------------------------------------------
-    // GESTI MULTI-DITO (2 DITA = UNDO, 3 DITA = REDO) & POINTER EVENTS CANVAS
+    // GESTI MULTI-DITO & POINTER EVENTS CANVAS (ATTACCO A LATENZA ZERO)
     // ------------------------------------------------------------------------
     function countActiveTouchPointers() {
         let count = 0;
@@ -826,7 +974,7 @@ export function createBoardController({
     infCanvas.addEventListener('pointerdown', (e) => {
         if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
 
-        // Palm rejection: se c'è già un pennino attivo, ignora qualsiasi tocco del palmo
+        // Palm rejection prioritario: ignora tocchi del palmo se un pennino è attivo
         if (e.pointerType === 'touch' && state.activePenPointerId !== null) {
             return;
         }
@@ -851,74 +999,97 @@ export function createBoardController({
                 state.touchGesture.startPos.set(e.pointerId, { x: sx, y: sy });
             }
 
-            // Pinch-zoom & pan a 2+ dita: annulla eventuale micro-tratto appena iniziato da 1 dito
+            // Se arriva un secondo dito entro 80ms dall'attacco: annulla silenziosamente il micro-tratto embrionale
             if (touchCount >= 2) {
                 clearTimeout(state.snapTimer);
+                cancelImageLongPress();
                 if (state.activeStroke && state.activePenPointerId === null) {
                     const age = performance.now() - state.activeStrokeStartTime;
-                    if (age < 120 || state.activeStroke.points.length <= 6) {
+                    if (age <= 80 || state.activeStroke.points.length <= 4) {
                         state.activeStroke = null;
                         state.activeStrokePointerId = null;
+                        resetBakedLiveBuffer();
+                        clearLiveCanvas();
                     } else {
                         commitActiveStroke();
                     }
                 }
                 state.singleTouchPanId = null;
                 state.lasso.drawing = false;
-                renderLiveOverlay();
+                renderLiveOverlayNow();
 
                 const tPts = getTouchPointersArray();
                 state.lastPinchDist = Math.hypot(tPts[0].x - tPts[1].x, tPts[0].y - tPts[1].y);
                 state.lastPanCenter = { x: (tPts[0].x + tPts[1].x) * 0.5, y: (tPts[0].y + tPts[1].y) * 0.5 };
                 return;
             }
+        }
 
-            // Modalità SOLO PENNA: un singolo dito esegue SOLO pan della lavagna (mai scrive/cancella)
-            if (state.inputMode === 'pen-only') {
-                state.singleTouchPanId = e.pointerId;
-                state.lastPanCenter = { x: sx, y: sy };
-                return;
+        const wp = screenToWorld(sx, sy);
+
+        // Sblocco diretto immagine bloccata (pressione prolungata 420ms o doppio tap)
+        if (canDirectUnlockImage(e) && state.pointers.size === 1) {
+            const hitImg = findImageAtWorldPoint(wp.x, wp.y);
+            if (hitImg) {
+                state.imgUnlock.pointerId = e.pointerId;
+                state.imgUnlock.imgId = hitImg.id;
+                state.imgUnlock.startX = sx;
+                state.imgUnlock.startY = sy;
+                state.imgUnlock.moved = false;
+                clearTimeout(state.imgUnlock.timer);
+                state.imgUnlock.timer = setTimeout(() => {
+                    if (state.imgUnlock.pointerId === e.pointerId && !state.imgUnlock.moved && !state.imageEditMode) {
+                        state.singleTouchPanId = null;
+                        state.lastPanCenter = null;
+                        state.lasso.drawing = false;
+                        state.lasso.path = [];
+                        clearLiveCanvas();
+                        toggleImageEditMode(true);
+                    }
+                }, IMAGE_LONG_PRESS_MS);
             }
         }
 
-        // Priorità assoluta pennino: annulla eventuali pan touch residui
+        // Modalità SOLO PENNA: un dito esegue solo pan (oltre a sblocco diretto immagini sopra)
+        if (e.pointerType === 'touch' && state.inputMode === 'pen-only') {
+            state.singleTouchPanId = e.pointerId;
+            state.lastPanCenter = { x: sx, y: sy };
+            return;
+        }
+
         if (e.pointerType === 'pen') {
             state.activePenPointerId = e.pointerId;
             state.singleTouchPanId = null;
         }
 
-        // Click centrale mouse o strumento Pan
+        // Pan con click centrale mouse o strumento Pan
         if ((e.pointerType === 'mouse' && e.button === 1) || state.tool === 'pan') {
             state.lastPanCenter = { x: sx, y: sy };
             return;
         }
 
-        // Gomma temporanea tramite estremità gomma o tasto laterale pennino
-        const stylusEraser = isStylusEraserEvent(e);
-        if (stylusEraser) {
+        // Gomma temporanea con tasto laterale / estremità gomma pennino
+        if (isStylusEraserEvent(e)) {
             state.tempEraserActive = true;
             state.eraserSessionRemoved = [];
             state.eraserCursorScreen = { x: sx, y: sy };
-            eraseAtWorldPoint(screenToWorld(sx, sy));
-            renderLiveOverlay();
+            eraseAtWorldPoint(wp);
+            renderLiveOverlayNow();
             return;
         }
 
-        const wp = screenToWorld(sx, sy);
-
-        // Strumento Gomma
         if (state.tool === 'eraser') {
             state.eraserSessionRemoved = [];
             state.eraserCursorScreen = { x: sx, y: sy };
             eraseAtWorldPoint(wp);
-            renderLiveOverlay();
+            renderLiveOverlayNow();
             return;
         }
 
-        // Strumento Lazo
         if (state.tool === 'lasso') {
             const hit = hitTestLassoHandle(sx, sy);
             if (hit) {
+                cancelImageLongPress();
                 state.lasso.dragMode = hit;
                 state.lasso.dragStartWorld = wp;
                 state.lasso.origBbox = { ...state.lasso.bbox };
@@ -931,12 +1102,13 @@ export function createBoardController({
             clearLassoSelection(true);
             state.lasso.drawing = true;
             state.lasso.path = [wp];
-            renderLiveOverlay();
+            renderLiveOverlayNow();
             return;
         }
 
-        // Scrittura Penna / Evidenziatore con One Euro Filter
+        // ATTACCO A LATENZA ZERO: disegna subito il punto iniziale su liveCanvas
         filter2D.reset();
+        resetBakedLiveBuffer();
         const now = e.timeStamp || performance.now();
         const filteredScreen = filter2D.filter(sx, sy, now);
         const startWp = screenToWorld(filteredScreen.x, filteredScreen.y);
@@ -952,16 +1124,16 @@ export function createBoardController({
             isSnapped: false,
             points: [{ x: startWp.x, y: startWp.y, p: pressure, t: now }]
         };
-        renderLiveOverlay();
+        // Rendering sincrono immediato al primo pointerdown (0ms delay)
+        renderLiveOverlayNow(null);
     });
 
     infCanvas.addEventListener('pointermove', (e) => {
         if (!state.pointers.has(e.pointerId)) {
-            // Mostra anello gomma in hover pennino/mouse
             if ((state.tool === 'eraser' || isStylusEraserEvent(e)) && e.pointerType !== 'touch') {
                 const rect = infCanvas.getBoundingClientRect();
                 state.eraserCursorScreen = { x: e.clientX - rect.left, y: e.clientY - rect.top };
-                renderLiveOverlay();
+                scheduleLiveRender(null);
             }
             return;
         }
@@ -971,7 +1143,14 @@ export function createBoardController({
         const sy = e.clientY - rect.top;
         state.pointers.set(e.pointerId, { x: sx, y: sy, type: e.pointerType });
 
-        // Aggiorna soglia movimento per riconoscimento tap 2/3 dita
+        // Controllo movimento per long-press sblocco immagine
+        if (state.imgUnlock.pointerId === e.pointerId && !state.imgUnlock.moved) {
+            if (Math.hypot(sx - state.imgUnlock.startX, sy - state.imgUnlock.startY) > 12) {
+                state.imgUnlock.moved = true;
+                cancelImageLongPress();
+            }
+        }
+
         if (e.pointerType === 'touch') {
             const orig = state.touchGesture.startPos.get(e.pointerId);
             if (orig && Math.hypot(sx - orig.x, sy - orig.y) > 18) {
@@ -996,7 +1175,7 @@ export function createBoardController({
             return;
         }
 
-        // Pan con 1 dito (in modalità Solo Penna) o strumento Pan o tasto centrale mouse
+        // Pan 1 dito (Solo Penna) o strumento Pan o tasto centrale mouse
         if (
             state.singleTouchPanId === e.pointerId ||
             (state.tool === 'pan' && state.lastPanCenter) ||
@@ -1011,10 +1190,9 @@ export function createBoardController({
             return;
         }
 
-        // Ignora tocchi se è in corso un tratto pennino
         if (e.pointerType === 'touch' && state.activePenPointerId !== null) return;
 
-        // Gomma (strumento o tasto laterale/gomma pennino)
+        // Gomma
         if (state.tool === 'eraser' || state.tempEraserActive) {
             const events = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [e];
             for (const ev of events) {
@@ -1023,18 +1201,18 @@ export function createBoardController({
                 state.eraserCursorScreen = { x: esx, y: esy };
                 eraseAtWorldPoint(screenToWorld(esx, esy));
             }
-            renderLiveOverlay();
+            scheduleLiveRender(null);
             return;
         }
 
-        // Lazo: disegno o manipolazione (sposta / ridimensiona)
+        // Lazo
         if (state.tool === 'lasso') {
             const wp = screenToWorld(sx, sy);
             if (state.lasso.drawing) {
                 const last = state.lasso.path[state.lasso.path.length - 1];
                 if (!last || Math.hypot(wp.x - last.x, wp.y - last.y) > 4 / state.cam.zoom) {
                     state.lasso.path.push(wp);
-                    renderLiveOverlay();
+                    scheduleLiveRender(null);
                 }
                 return;
             }
@@ -1084,10 +1262,11 @@ export function createBoardController({
             return;
         }
 
-        // Scrittura attiva: getCoalescedEvents + One Euro Filter + getPredictedEvents
+        // Scrittura attiva: alta sensibilità (0.22 / zoom) + rAF decoupled
         if (state.activeStroke && state.activeStrokePointerId === e.pointerId && !state.snappedCurrent) {
             const coalesced = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [e];
             const events = coalesced && coalesced.length > 0 ? coalesced : [e];
+            const minDist = 0.22 / state.cam.zoom;
 
             for (const ev of events) {
                 const esx = ev.clientX - rect.left;
@@ -1099,11 +1278,11 @@ export function createBoardController({
 
                 const pts = state.activeStroke.points;
                 const lastPt = pts[pts.length - 1];
-                if (Math.hypot(wp.x - lastPt.x, wp.y - lastPt.y) > 0.55 / state.cam.zoom) {
+                if (Math.hypot(wp.x - lastPt.x, wp.y - lastPt.y) > minDist) {
                     pts.push({ x: wp.x, y: wp.y, p: pressure, t: ts });
                 }
 
-                // Timer Hold-to-Snap forme
+                // Hold-to-Snap forme
                 clearTimeout(state.snapTimer);
                 state.snapTimer = setTimeout(() => {
                     if (!state.activeStroke || state.snappedCurrent) return;
@@ -1112,13 +1291,13 @@ export function createBoardController({
                         state.activeStroke.points = snapped.points;
                         state.activeStroke.isSnapped = true;
                         state.snappedCurrent = true;
-                        if (onToast) onToast(`✨ ${snapped.label}`);
-                        renderLiveOverlay(null);
+                        resetBakedLiveBuffer();
+                        if (onToast) onToast(snapped.label);
+                        renderLiveOverlayNow(null);
                     }
                 }, state.snapDelayMs);
             }
 
-            // Punti predetti (solo preview effimera su liveCanvas, mai salvati)
             let predictedPts = null;
             if (typeof e.getPredictedEvents === 'function') {
                 const pred = e.getPredictedEvents();
@@ -1137,7 +1316,8 @@ export function createBoardController({
                 }
             }
 
-            renderLiveOverlay(predictedPts);
+            // Singolo scheduling rAF per evitare ridisegni multipli nello stesso frame
+            scheduleLiveRender(predictedPts);
         }
     });
 
@@ -1146,12 +1326,13 @@ export function createBoardController({
         const finished = state.activeStroke;
         state.activeStroke = null;
         state.activeStrokePointerId = null;
+        resetBakedLiveBuffer();
+        clearLiveCanvas();
 
         finalizeStrokeBounds(finished);
         state.strokes.push(finished);
         pushHistory({ type: 'add_stroke', stroke: finished });
 
-        clearLiveCanvas();
         renderStrokeToContext(infCtx, finished, worldToScreen, state.cam.zoom, state.paperTheme);
 
         if (onScheduleSave) onScheduleSave();
@@ -1160,17 +1341,47 @@ export function createBoardController({
 
     function handlePointerEnd(e) {
         const wasTouch = e.pointerType === 'touch';
+        const rect = infCanvas.getBoundingClientRect();
+        const sx = e.clientX - rect.left;
+        const sy = e.clientY - rect.top;
+
+        // Controllo doppio tap diretto su immagine bloccata
+        if (state.imgUnlock.pointerId === e.pointerId) {
+            const wasUnmoved = !state.imgUnlock.moved && Math.hypot(sx - state.imgUnlock.startX, sy - state.imgUnlock.startY) <= 14;
+            const tappedImgId = state.imgUnlock.imgId;
+            cancelImageLongPress();
+
+            if (wasUnmoved && tappedImgId && !state.imageEditMode) {
+                const now = performance.now();
+                const isDoubleTap =
+                    state.imgUnlock.lastTapImgId === tappedImgId &&
+                    (now - state.imgUnlock.lastTapTime) < 360 &&
+                    Math.hypot(sx - state.imgUnlock.lastTapX, sy - state.imgUnlock.lastTapY) < 24;
+
+                if (isDoubleTap) {
+                    state.imgUnlock.lastTapImgId = null;
+                    state.lasso.drawing = false;
+                    state.lasso.path = [];
+                    clearLiveCanvas();
+                    toggleImageEditMode(true);
+                } else {
+                    state.imgUnlock.lastTapImgId = tappedImgId;
+                    state.imgUnlock.lastTapTime = now;
+                    state.imgUnlock.lastTapX = sx;
+                    state.imgUnlock.lastTapY = sy;
+                }
+            }
+        }
+
         state.pointers.delete(e.pointerId);
 
-        if (state.activePenPointerId === e.pointerId) {
-            state.activePenPointerId = null;
-        }
+        if (state.activePenPointerId === e.pointerId) state.activePenPointerId = null;
         if (state.singleTouchPanId === e.pointerId) {
             state.singleTouchPanId = null;
             state.lastPanCenter = null;
         }
 
-        // Gestione riconoscimento doppio tap 2/3 dita quando si solleva l'ultimo dito
+        // Doppio tap 2 dita = Undo, 3 dita = Redo
         if (wasTouch && countActiveTouchPointers() === 0) {
             const g = state.touchGesture;
             const now = performance.now();
@@ -1179,9 +1390,9 @@ export function createBoardController({
                 if (g.lastTapFingers === g.maxFingers && (now - g.lastTapTime) < 390) {
                     g.lastTapFingers = 0;
                     if (g.maxFingers === 2) {
-                        if (undo() && onToast) onToast('↩ Annullato (2 dita)');
+                        if (undo() && onToast) onToast('Annullato (2 dita)');
                     } else if (g.maxFingers === 3) {
-                        if (redo() && onToast) onToast('↪ Ripristinato (3 dita)');
+                        if (redo() && onToast) onToast('Ripristinato (3 dita)');
                     }
                 } else {
                     g.lastTapFingers = g.maxFingers;
@@ -1194,9 +1405,7 @@ export function createBoardController({
 
         if (countActiveTouchPointers() < 2) {
             state.lastPinchDist = null;
-            if (!state.singleTouchPanId && state.tool !== 'pan') {
-                state.lastPanCenter = null;
-            }
+            if (!state.singleTouchPanId && state.tool !== 'pan') state.lastPanCenter = null;
         }
         if (state.tool === 'pan' && state.pointers.size === 0) {
             state.lastPanCenter = null;
@@ -1204,17 +1413,15 @@ export function createBoardController({
 
         clearTimeout(state.snapTimer);
 
-        // Chiusura gomma (permanente o tasto laterale)
         if (state.tool === 'eraser' || state.tempEraserActive) {
             flushEraserSession();
             state.tempEraserActive = false;
             if (e.pointerType === 'touch' || e.type === 'pointercancel') {
                 state.eraserCursorScreen = null;
             }
-            renderLiveOverlay();
+            renderLiveOverlayNow();
         }
 
-        // Chiusura Lazo
         if (state.tool === 'lasso') {
             if (state.lasso.drawing) {
                 finishLassoSelection();
@@ -1235,7 +1442,6 @@ export function createBoardController({
             }
         }
 
-        // Commit tratto attivo
         if (state.activeStroke && state.activeStrokePointerId === e.pointerId) {
             commitActiveStroke();
         }
@@ -1246,11 +1452,10 @@ export function createBoardController({
     infCanvas.addEventListener('pointerleave', () => {
         if (state.eraserCursorScreen) {
             state.eraserCursorScreen = null;
-            renderLiveOverlay();
+            renderLiveOverlayNow();
         }
     });
 
-    // Zoom focal-point con rotella mouse / trackpad
     infCanvas.addEventListener('wheel', (e) => {
         e.preventDefault();
         const rect = infCanvas.getBoundingClientRect();
@@ -1262,7 +1467,7 @@ export function createBoardController({
     }, { passive: false });
 
     // ------------------------------------------------------------------------
-    // IMMAGINI SPAZIALI (SPOSTA, RIDIMENSIONA, SCRIVI SOPRA)
+    // IMMAGINI SPAZIALI (SPOSTA, RIDIMENSIONA, SCRIVI SOPRA, SBLOCCO INTUITIVO)
     // ------------------------------------------------------------------------
     function updateSpatialImagesTransform() {
         for (const imgObj of state.images) {
@@ -1294,16 +1499,17 @@ export function createBoardController({
                 const bar = document.createElement('div');
                 bar.className = 'img-ctrl-bar';
                 bar.innerHTML = `
-                    <span class="text-9 font-mono-code accent-text">⠿ Sposta</span>
+                    <span class="text-10 font-mono-code accent-text flex items-center gap-1">${ICON_GRIP_SVG}<span>Sposta</span></span>
                     <div class="flex items-center gap-1">
-                        <button type="button" class="btn-lock-img text-9 font-mono-code px-1-5 py-0-5 rounded bg-sky-tint-25 text-sky-200 cursor-pointer">✓ Scrivi sopra</button>
-                        <button type="button" class="btn-del-img text-9 font-mono-code px-1-5 py-0-5 rounded bg-rose-tint-30 text-rose-200 cursor-pointer">✕</button>
+                        <button type="button" class="btn-lock-img text-10 font-mono-code px-2 py-0-5 rounded bg-sky-tint-25 text-sky-200 flex items-center gap-1 cursor-pointer">${ICON_CHECK_SVG}<span>Scrivi sopra</span></button>
+                        <button type="button" title="Elimina immagine" class="btn-del-img text-10 font-mono-code px-1-5 py-0-5 rounded bg-rose-tint-30 text-rose-200 flex items-center cursor-pointer">${ICON_CLOSE_SVG}</button>
                     </div>
                 `;
 
                 const resizeHandle = document.createElement('div');
                 resizeHandle.className = 'img-resize-handle';
-                resizeHandle.textContent = '↘';
+                resizeHandle.title = 'Ridimensiona immagine';
+                resizeHandle.innerHTML = ICON_RESIZE_SVG;
 
                 el.addEventListener('pointerdown', (ev) => {
                     if (ev.target.closest('button') || ev.target.closest('.img-resize-handle')) return;
@@ -1344,6 +1550,7 @@ export function createBoardController({
                     const before = cloneImagesShallow(state.images);
                     state.images = state.images.filter((x) => x.id !== imgObj.id);
                     pushHistory({ type: 'images_change', before, after: cloneImagesShallow(state.images) });
+                    if (state.images.length === 0) state.imageEditMode = false;
                     rebuildSpatialImagesDOM();
                     if (onScheduleSave) onScheduleSave();
                 });
@@ -1360,7 +1567,7 @@ export function createBoardController({
     async function insertImage(fileOrBlob) {
         if (!fileOrBlob) return;
         try {
-            if (onToast) onToast('🖼️ Inserimento immagine...');
+            if (onToast) onToast('Inserimento immagine...');
             const { dataUrl, naturalW, naturalH } = await compressAndLoadImage(fileOrBlob);
             const displayW = Math.min(340, Math.max(160, naturalW));
             const displayH = Math.round(displayW * (naturalH / naturalW));
@@ -1380,25 +1587,30 @@ export function createBoardController({
             state.imageEditMode = true;
             rebuildSpatialImagesDOM();
             if (onScheduleSave) onScheduleSave();
-            if (onToast) onToast('🖼️ Trascina o blocca (📐) per scriverci sopra');
+            if (onToast) onToast('Immagine inserita: posiziona o premi Scrivi sopra');
         } catch (err) {
             console.error(err);
-            if (onToast) onToast('❌ Immagine non valida');
+            if (onToast) onToast('Immagine non valida');
         }
     }
 
     function toggleImageEditMode(forceState) {
+        if (state.images.length === 0) {
+            state.imageEditMode = false;
+            rebuildSpatialImagesDOM();
+            return;
+        }
         state.imageEditMode = typeof forceState === 'boolean' ? forceState : !state.imageEditMode;
         rebuildSpatialImagesDOM();
         if (onToast) {
             onToast(state.imageEditMode
-                ? '📐 Immagini sbloccate: sposta o ridimensiona'
-                : '✒️ Immagini bloccate: ora puoi scriverci sopra');
+                ? 'Immagini sbloccate: sposta, ridimensiona o elimina'
+                : 'Immagini bloccate: puoi scrivere sopra');
         }
     }
 
     // ------------------------------------------------------------------------
-    // SCHEDE TESTO SPAZIALI (ADATTIVE AL TEMA FOGLIO)
+    // SCHEDE TESTO SPAZIALI
     // ------------------------------------------------------------------------
     function updateSpatialCardsTransform() {
         for (const card of state.cards) {
@@ -1421,8 +1633,8 @@ export function createBoardController({
 
             el.innerHTML = `
                 <div class="card-drag-bar flex items-center justify-between pb-1">
-                    <span class="card-handle-label text-9 font-mono-code uppercase tracking-wider">⠿ Nota Testo</span>
-                    <button type="button" title="Elimina nota" class="btn-del-card text-11 text-rose-300 bg-rose-tint-15 hover-del px-2 py-0-5 rounded cursor-pointer">✕</button>
+                    <span class="card-handle-label text-10 font-mono-code uppercase tracking-wider flex items-center gap-1">${ICON_GRIP_SVG}<span>Nota Testo</span></span>
+                    <button type="button" title="Elimina nota" class="btn-del-card text-rose-300 bg-rose-tint-15 hover-del px-1-5 py-0-5 rounded flex items-center cursor-pointer">${ICON_CLOSE_SVG}</button>
                 </div>
                 <textarea rows="3" placeholder="Scrivi testo o [[Nome Lavagna]]..."
                     class="spatial-card-textarea bg-transparent text-xs focus-none resize-y leading-relaxed w-full">${escapeHTML(card.text || '')}</textarea>
@@ -1480,7 +1692,6 @@ export function createBoardController({
         if (onScheduleSave) onScheduleSave();
     }
 
-    // Eventi globali per drag immagini & schede testo
     window.addEventListener('pointermove', (ev) => {
         if (activeImageInteraction) {
             const { type, imgObj, el, startX, startY, startWx, startWy, startW } = activeImageInteraction;
@@ -1554,7 +1765,6 @@ export function createBoardController({
         ctx.fillStyle = blackGrad;
         ctx.fillRect(0, 0, w, h);
 
-        // Reticolo posizione corrente (S, V)
         const rx = hsv.s * w;
         const ry = (1 - hsv.v) * h;
         ctx.save();
@@ -1596,11 +1806,9 @@ export function createBoardController({
             hexInp.value = colorValue === 'ink-auto' ? 'AUTO' : colorValue.toUpperCase();
         }
         if (prevDot) {
-            if (colorValue === 'ink-auto') {
-                prevDot.style.background = 'linear-gradient(135deg, #f8fafc 50%, #0f172a 50%)';
-            } else {
-                prevDot.style.background = resolved;
-            }
+            prevDot.style.background = colorValue === 'ink-auto'
+                ? 'linear-gradient(135deg, #f8fafc 50%, #0f172a 50%)'
+                : resolved;
         }
         renderCustomPaletteDOM();
     }
@@ -1610,7 +1818,6 @@ export function createBoardController({
         if (!grid) return;
         grid.innerHTML = '';
 
-        // 1. Swatch fisso Inchiostro Adattivo (ink-auto)
         const autoBtn = document.createElement('button');
         autoBtn.type = 'button';
         autoBtn.title = 'Inchiostro Auto (bianco su scuro, nero su foglio chiaro)';
@@ -1618,14 +1825,13 @@ export function createBoardController({
         autoBtn.addEventListener('click', () => applyColorSelection('ink-auto', false));
         grid.appendChild(autoBtn);
 
-        // 2. Palette personalizzabile
         state.customPalette.forEach((hex, idx) => {
             const wrap = document.createElement('div');
             wrap.className = 'palette-swatch-wrap';
 
             const btn = document.createElement('button');
             btn.type = 'button';
-            btn.title = `${hex.toUpperCase()} (tieni premuto o clicca ✕ per rimuovere)`;
+            btn.title = `${hex.toUpperCase()}`;
             btn.className = `palette-swatch ${state.color.toLowerCase() === hex.toLowerCase() ? 'is-active' : ''}`;
             btn.style.background = hex;
             btn.addEventListener('click', () => applyColorSelection(hex, true));
@@ -1648,7 +1854,6 @@ export function createBoardController({
             grid.appendChild(wrap);
         });
 
-        // 3. Pulsante + per salvare il colore HSV attuale nella palette rapida
         if (state.customPalette.length < 10) {
             const addBtn = document.createElement('button');
             addBtn.type = 'button';
@@ -1662,7 +1867,7 @@ export function createBoardController({
                     state.customPalette.push(hex);
                     renderCustomPaletteDOM();
                     if (onPaletteChange) onPaletteChange([...state.customPalette]);
-                    if (onToast) onToast(`🎨 Salvato ${hex.toUpperCase()} nella palette`);
+                    if (onToast) onToast(`Colore ${hex.toUpperCase()} salvato in palette`);
                 }
             });
             grid.appendChild(addBtn);
@@ -1724,7 +1929,6 @@ export function createBoardController({
             });
         }
 
-        // Azioni barra contestuale Lazo
         if (lassoActionBar) {
             lassoActionBar.querySelectorAll('[data-lasso-color]').forEach((btn) => {
                 btn.addEventListener('click', (ev) => {
@@ -1753,13 +1957,11 @@ export function createBoardController({
     }
 
     // ------------------------------------------------------------------------
-    // API PUBBLICA DEL CONTROLLER LAVAGNA
+    // API PUBBLICA
     // ------------------------------------------------------------------------
     function setTool(toolName) {
         state.tool = toolName;
-        if (toolName !== 'lasso') {
-            clearLassoSelection(true);
-        }
+        if (toolName !== 'lasso') clearLassoSelection(true);
         if (state.imageEditMode && (toolName === 'pen' || toolName === 'highlighter' || toolName === 'eraser' || toolName === 'lasso')) {
             toggleImageEditMode(false);
         }
@@ -1774,14 +1976,10 @@ export function createBoardController({
     function setPaperTheme(themeKey) {
         if (!PAPER_THEMES[themeKey]) return;
         state.paperTheme = themeKey;
-        if (workspaceEl) {
-            workspaceEl.dataset.paperTheme = themeKey;
-        }
-        if (onColorChange) {
-            onColorChange(state.color, resolveInkColor(state.color, state.paperTheme, false));
-        }
+        if (workspaceEl) workspaceEl.dataset.paperTheme = themeKey;
+        if (onColorChange) onColorChange(state.color, resolveInkColor(state.color, state.paperTheme, false));
         renderInfiniteBoard();
-        renderLiveOverlay();
+        renderLiveOverlayNow();
     }
 
     function setInputMode(mode) {
@@ -1813,9 +2011,11 @@ export function createBoardController({
     function loadNeuron(mem) {
         clearLassoSelection(false);
         clearHistory();
+        cancelImageLongPress();
         state.activeStroke = null;
         state.activeStrokePointerId = null;
         state.imageEditMode = false;
+        resetBakedLiveBuffer();
 
         state.cam = mem.viewport ? { ...mem.viewport } : { x: 0, y: 0, zoom: 1.0 };
         state.strokes = JSON.parse(JSON.stringify(mem.strokes || []));

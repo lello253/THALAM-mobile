@@ -141,11 +141,11 @@ export async function exportBoardToPDF({ strokes = [], cards = [], images = [], 
     const hasImages = images.length > 0;
 
     if (!hasStrokes && !hasCards && !hasImages) {
-        if (onToast) onToast('⚠️ Lavagna vuota');
+        if (onToast) onToast('Lavagna vuota');
         return;
     }
 
-    if (onToast) onToast('📄 Generazione PDF...');
+    if (onToast) onToast('Generazione PDF...');
 
     // Cede un frame al browser per mostrare il toast prima della rasterizzazione
     await new Promise((r) => setTimeout(r, 30));
@@ -322,9 +322,9 @@ export async function exportBoardToPDF({ strokes = [], cards = [], images = [], 
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 4000);
 
-        if (onToast) onToast(`📄 PDF pronto (${jpegPages.length} pag.)`);
+        if (onToast) onToast(`PDF pronto (${jpegPages.length} pag.)`);
     } catch (err) {
         console.error(err);
-        if (onToast) onToast('❌ Errore creazione PDF');
+        if (onToast) onToast('Errore creazione PDF');
     }
 }

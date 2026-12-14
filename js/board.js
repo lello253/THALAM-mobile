@@ -18,6 +18,7 @@ import {
     pointInPolygon,
     strokeIntersectsCircle
 } from './ink-engine.js';
+import { recognizeHandwriting } from './ocr-engine.js';
 
 const MAX_BOARD_ZOOM = 10.0; // 1000%
 const MIN_BOARD_ZOOM = 0.25; // 25%
@@ -25,11 +26,14 @@ const MAX_HISTORY = 60;
 const LONG_STROKE_THRESHOLD = 90;
 const LONG_STROKE_TAIL_WINDOW = 28;
 const IMAGE_LONG_PRESS_MS = 420;
+const MIN_CARD_WIDTH = 180;
+const MAX_CARD_WIDTH = 680;
 
 const ICON_GRIP_SVG = `<svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="6" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="18" r="1"/></svg>`;
 const ICON_CHECK_SVG = `<svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>`;
 const ICON_CLOSE_SVG = `<svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>`;
 const ICON_RESIZE_SVG = `<svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 9 9 15"/><path d="M21 15v6h-6"/><path d="M21 21 14 14"/></svg>`;
+const ICON_BOLT_XS = `<svg style="width:12px;height:12px;flex-shrink:0;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>`;
 
 // ----------------------------------------------------------------------------
 // HELPER CONVERSIONE COLORE HSV <-> HEX
@@ -125,6 +129,8 @@ export function createBoardController({
     spatialCardsLayer,
     spatialImagesLayer,
     lassoActionBar,
+    cardFormatToolbar,
+    ocrPreviewModal,
     zoomHudEl,
     getAppState,
     onScheduleSave,
@@ -134,7 +140,8 @@ export function createBoardController({
     onImageEditStateChange,
     onToolChange,
     onColorChange,
-    onPaletteChange
+    onPaletteChange,
+    onOpenWikiLink
 }) {
     const infCtx = infCanvas.getContext('2d', { alpha: true });
 
@@ -343,6 +350,18 @@ export function createBoardController({
             }
             case 'cards_change': {
                 state.cards = cloneCards(cmd.before);
+                hideCardFormatToolbar();
+                rebuildSpatialCardsDOM();
+                break;
+            }
+            case 'ocr_replace': {
+                const sorted = [...cmd.deletedEntries].sort((a, b) => a.index - b.index);
+                for (const item of sorted) {
+                    const insertAt = Math.max(0, Math.min(state.strokes.length, item.index));
+                    state.strokes.splice(insertAt, 0, item.stroke);
+                }
+                state.cards = cloneCards(cmd.beforeCards);
+                hideCardFormatToolbar();
                 rebuildSpatialCardsDOM();
                 break;
             }
@@ -404,6 +423,19 @@ export function createBoardController({
             }
             case 'cards_change': {
                 state.cards = cloneCards(cmd.after);
+                hideCardFormatToolbar();
+                rebuildSpatialCardsDOM();
+                break;
+            }
+            case 'ocr_replace': {
+                const sortedDesc = [...cmd.deletedEntries].sort((a, b) => b.index - a.index);
+                for (const item of sortedDesc) {
+                    const idx = state.strokes.indexOf(item.stroke);
+                    if (idx !== -1) state.strokes.splice(idx, 1);
+                    else if (item.index < state.strokes.length) state.strokes.splice(item.index, 1);
+                }
+                state.cards = cloneCards(cmd.afterCards);
+                hideCardFormatToolbar();
                 rebuildSpatialCardsDOM();
                 break;
             }
@@ -1629,8 +1661,164 @@ export function createBoardController({
     }
 
     // ------------------------------------------------------------------------
-    // SCHEDE TESTO SPAZIALI
+    // SCHEDE TESTO SPAZIALI EVOLUTE (PLUS JAKARTA SANS, AUTO-EXPAND,
+    // RIDIMENSIONAMENTO LARGHEZZA, TOOLBAR FORMATTAZIONE & WIKILINKS)
     // ------------------------------------------------------------------------
+    let focusedCardId = null;
+    let activeCardResize = null;
+    let ocrPendingContext = null;
+    let ocrSelectedFontSize = 16;
+    let ocrBusy = false;
+
+    function autoSizeTextarea(ta) {
+        if (!ta) return;
+        ta.style.height = 'auto';
+        ta.style.height = `${Math.max(28, ta.scrollHeight)}px`;
+    }
+
+    function applyCardVisualStyle(card, el, ta) {
+        const fontSize = card.fontSize || 16;
+        const textColor = card.textColor || 'ink-auto';
+        const resolved = resolveInkColor(textColor, state.paperTheme, false);
+        if (el) el.style.width = `${card.width || 260}px`;
+        if (ta) {
+            ta.style.fontSize = `${fontSize}px`;
+            ta.style.fontWeight = fontSize >= 20 ? '600' : '400';
+            ta.style.color = resolved;
+            autoSizeTextarea(ta);
+        }
+    }
+
+    function renderCardWikiLinks(card, linksEl) {
+        if (!linksEl) return;
+        const regex = /\[\[([^\]]+)\]\]/g;
+        const titles = [];
+        const seen = new Set();
+        let match;
+        while ((match = regex.exec(card.text || '')) !== null) {
+            const clean = match[1].trim();
+            const key = clean.toLowerCase();
+            if (clean && !seen.has(key)) {
+                seen.add(key);
+                titles.push(clean);
+            }
+        }
+        if (titles.length === 0) {
+            linksEl.classList.add('hidden');
+            linksEl.innerHTML = '';
+            return;
+        }
+        linksEl.classList.remove('hidden');
+        linksEl.innerHTML = titles.map((t) => `
+            <button type="button" data-card-wikilink="${escapeHTML(t)}" class="card-wikilink-badge">
+                ${ICON_BOLT_XS}
+                <span class="truncate" style="max-width:160px;">${escapeHTML(t)}</span>
+            </button>
+        `).join('');
+    }
+
+    function syncCardFormatToolbarUI(card) {
+        if (!cardFormatToolbar || !card) return;
+        const curSize = card.fontSize || 16;
+        const curColor = (card.textColor || 'ink-auto').toLowerCase();
+        cardFormatToolbar.querySelectorAll('[data-card-size]').forEach((btn) => {
+            btn.classList.toggle('is-active', parseInt(btn.dataset.cardSize, 10) === curSize);
+        });
+        cardFormatToolbar.querySelectorAll('[data-card-color]').forEach((btn) => {
+            btn.classList.toggle('is-active', btn.dataset.cardColor.toLowerCase() === curColor);
+        });
+    }
+
+    function positionCardFormatToolbar() {
+        if (!cardFormatToolbar || !focusedCardId) return;
+        const card = state.cards.find((c) => c.id === focusedCardId);
+        const el = spatialCardsLayer.querySelector(`[data-card-id="${focusedCardId}"]`);
+        if (!card || !el) {
+            hideCardFormatToolbar();
+            return;
+        }
+        cardFormatToolbar.classList.remove('hidden');
+        syncCardFormatToolbarUI(card);
+
+        const wsRect = workspaceEl.getBoundingClientRect();
+        const cardRect = el.getBoundingClientRect();
+        const barW = cardFormatToolbar.offsetWidth || 320;
+        const barH = cardFormatToolbar.offsetHeight || 42;
+
+        let left = (cardRect.left - wsRect.left) + (cardRect.width * 0.5) - (barW * 0.5);
+        left = Math.max(12, Math.min(infW - barW - 12, left));
+        let top = (cardRect.top - wsRect.top) - barH - 10;
+        if (top < 64) top = (cardRect.bottom - wsRect.top) + 10;
+        if (top + barH > infH - 14) top = Math.max(64, infH - barH - 14);
+
+        cardFormatToolbar.style.left = `${left}px`;
+        cardFormatToolbar.style.top = `${top}px`;
+    }
+
+    function hideCardFormatToolbar() {
+        focusedCardId = null;
+        if (cardFormatToolbar) cardFormatToolbar.classList.add('hidden');
+        spatialCardsLayer.querySelectorAll('.spatial-card.is-focused').forEach((n) => n.classList.remove('is-focused'));
+    }
+
+    function applyQuickInsertToFocusedCard(kind) {
+        if (!focusedCardId) return;
+        const card = state.cards.find((c) => c.id === focusedCardId);
+        const el = spatialCardsLayer.querySelector(`[data-card-id="${focusedCardId}"]`);
+        const ta = el ? el.querySelector('textarea') : null;
+        if (!card || !ta) return;
+
+        const val = ta.value;
+        const selStart = ta.selectionStart ?? val.length;
+        const selEnd = ta.selectionEnd ?? val.length;
+
+        if (kind === 'wikilink') {
+            const selected = val.slice(selStart, selEnd);
+            const insertion = `[[${selected}]]`;
+            ta.value = val.slice(0, selStart) + insertion + val.slice(selEnd);
+            const cursorPos = selected ? selStart + insertion.length : selStart + 2;
+            ta.setSelectionRange(cursorPos, cursorPos);
+        } else {
+            const lineStart = val.lastIndexOf('\n', Math.max(0, selStart - 1)) + 1;
+            const lineRest = val.slice(lineStart);
+            if (kind === 'bullet') {
+                if (lineRest.startsWith('• ')) {
+                    ta.value = val.slice(0, lineStart) + lineRest.slice(2);
+                    const nextPos = Math.max(lineStart, selStart - 2);
+                    ta.setSelectionRange(nextPos, nextPos);
+                } else if (lineRest.startsWith('☐ ') || lineRest.startsWith('☑ ')) {
+                    ta.value = val.slice(0, lineStart) + '• ' + lineRest.slice(2);
+                    ta.setSelectionRange(selStart, selStart);
+                } else {
+                    ta.value = val.slice(0, lineStart) + '• ' + lineRest;
+                    ta.setSelectionRange(selStart + 2, selStart + 2);
+                }
+            } else if (kind === 'checklist') {
+                if (lineRest.startsWith('☐ ')) {
+                    ta.value = val.slice(0, lineStart) + '☑ ' + lineRest.slice(2);
+                    ta.setSelectionRange(selStart, selStart);
+                } else if (lineRest.startsWith('☑ ')) {
+                    ta.value = val.slice(0, lineStart) + lineRest.slice(2);
+                    const nextPos = Math.max(lineStart, selStart - 2);
+                    ta.setSelectionRange(nextPos, nextPos);
+                } else if (lineRest.startsWith('• ')) {
+                    ta.value = val.slice(0, lineStart) + '☐ ' + lineRest.slice(2);
+                    ta.setSelectionRange(selStart, selStart);
+                } else {
+                    ta.value = val.slice(0, lineStart) + '☐ ' + lineRest;
+                    ta.setSelectionRange(selStart + 2, selStart + 2);
+                }
+            }
+        }
+
+        card.text = ta.value;
+        autoSizeTextarea(ta);
+        renderCardWikiLinks(card, el.querySelector('.card-wikilinks-bar'));
+        ta.focus();
+        positionCardFormatToolbar();
+        if (onScheduleSave) onScheduleSave();
+    }
+
     function updateSpatialCardsTransform() {
         for (const card of state.cards) {
             const el = spatialCardsLayer.querySelector(`[data-card-id="${card.id}"]`);
@@ -1640,31 +1828,48 @@ export function createBoardController({
             el.style.top = `${sp.y}px`;
             el.style.transform = `scale(${state.cam.zoom})`;
         }
+        if (focusedCardId) positionCardFormatToolbar();
+    }
+
+    function refreshAllCardsThemeStyle() {
+        for (const card of state.cards) {
+            const el = spatialCardsLayer.querySelector(`[data-card-id="${card.id}"]`);
+            if (!el) continue;
+            applyCardVisualStyle(card, el, el.querySelector('textarea'));
+        }
     }
 
     function rebuildSpatialCardsDOM() {
         spatialCardsLayer.innerHTML = '';
         for (const card of state.cards) {
             const el = document.createElement('div');
-            el.className = 'spatial-card';
-            el.style.width = `${card.width || 240}px`;
+            el.className = `spatial-card ${card.id === focusedCardId ? 'is-focused' : ''}`;
+            el.style.width = `${card.width || 260}px`;
             el.dataset.cardId = card.id;
 
             el.innerHTML = `
                 <div class="card-drag-bar flex items-center justify-between pb-1">
-                    <span class="card-handle-label text-10 font-mono-code uppercase tracking-wider flex items-center gap-1">${ICON_GRIP_SVG}<span>Nota Testo</span></span>
+                    <span class="card-handle-label text-10 font-mono-code uppercase tracking-wider flex items-center gap-1">${ICON_GRIP_SVG}<span>Nota</span></span>
                     <button type="button" title="Elimina nota" class="btn-del-card text-rose-300 bg-rose-tint-15 hover-del px-1-5 py-0-5 rounded flex items-center cursor-pointer">${ICON_CLOSE_SVG}</button>
                 </div>
-                <textarea rows="3" placeholder="Scrivi testo o [[Nome Lavagna]]..."
-                    class="spatial-card-textarea bg-transparent text-xs focus-none resize-y leading-relaxed w-full">${escapeHTML(card.text || '')}</textarea>
+                <textarea rows="1" placeholder="Scrivi testo o [[Nome Lavagna]]..."
+                    class="spatial-card-textarea bg-transparent focus-none w-full">${escapeHTML(card.text || '')}</textarea>
+                <div class="card-wikilinks-bar hidden"></div>
+                <div class="card-resize-right" title="Trascina per ridimensionare la larghezza"></div>
+                <div class="card-resize-corner" title="Trascina per ridimensionare la larghezza"></div>
             `;
 
             const handle = el.querySelector('.card-drag-bar');
             const delBtn = el.querySelector('.btn-del-card');
+            const ta = el.querySelector('textarea');
+            const linksEl = el.querySelector('.card-wikilinks-bar');
+            const resizeRight = el.querySelector('.card-resize-right');
+            const resizeCorner = el.querySelector('.card-resize-corner');
 
             delBtn.addEventListener('pointerdown', (ev) => ev.stopPropagation());
             delBtn.addEventListener('click', (ev) => {
                 ev.stopPropagation();
+                if (focusedCardId === card.id) hideCardFormatToolbar();
                 const before = cloneCards(state.cards);
                 state.cards = state.cards.filter((c) => c.id !== card.id);
                 pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
@@ -1685,30 +1890,334 @@ export function createBoardController({
                 };
             });
 
-            const ta = el.querySelector('textarea');
+            const startWidthResize = (ev) => {
+                ev.stopPropagation();
+                ev.preventDefault();
+                activeCardResize = {
+                    card,
+                    el,
+                    ta,
+                    startX: ev.clientX,
+                    startW: card.width || 260,
+                    beforeCards: cloneCards(state.cards)
+                };
+            };
+            resizeRight.addEventListener('pointerdown', startWidthResize);
+            resizeCorner.addEventListener('pointerdown', startWidthResize);
+
             ta.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+            ta.addEventListener('focus', () => {
+                spatialCardsLayer.querySelectorAll('.spatial-card.is-focused').forEach((n) => n.classList.remove('is-focused'));
+                el.classList.add('is-focused');
+                focusedCardId = card.id;
+                positionCardFormatToolbar();
+            });
             ta.addEventListener('input', () => {
                 card.text = ta.value;
+                autoSizeTextarea(ta);
+                renderCardWikiLinks(card, linksEl);
+                if (focusedCardId === card.id) positionCardFormatToolbar();
                 if (onScheduleSave) onScheduleSave();
             });
 
+            linksEl.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+            linksEl.addEventListener('click', (ev) => {
+                const badge = ev.target.closest('[data-card-wikilink]');
+                if (badge && onOpenWikiLink) {
+                    ev.stopPropagation();
+                    onOpenWikiLink(badge.dataset.cardWikilink);
+                }
+            });
+
             spatialCardsLayer.appendChild(el);
+            applyCardVisualStyle(card, el, ta);
+            renderCardWikiLinks(card, linksEl);
         }
         updateSpatialCardsTransform();
     }
 
-    function addTextCard() {
+    function addTextCard(customOpts = {}) {
         const before = cloneCards(state.cards);
-        state.cards.push({
+        const newCard = {
             id: 'c_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 4),
-            wx: state.cam.x - 115,
-            wy: state.cam.y - 50,
-            width: 245,
-            text: ''
-        });
-        pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
+            wx: customOpts.wx !== undefined ? customOpts.wx : state.cam.x - 130,
+            wy: customOpts.wy !== undefined ? customOpts.wy : state.cam.y - 45,
+            width: Math.max(MIN_CARD_WIDTH, Math.min(MAX_CARD_WIDTH, customOpts.width || 260)),
+            fontSize: customOpts.fontSize || 16,
+            textColor: customOpts.textColor || 'ink-auto',
+            text: customOpts.text || ''
+        };
+        state.cards.push(newCard);
+        if (customOpts.recordHistory !== false) {
+            pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
+        }
         rebuildSpatialCardsDOM();
         if (onScheduleSave) onScheduleSave();
+
+        if (customOpts.focusNew !== false) {
+            const newTa = spatialCardsLayer.querySelector(`[data-card-id="${newCard.id}"] textarea`);
+            if (newTa) {
+                requestAnimationFrame(() => {
+                    newTa.focus();
+                    autoSizeTextarea(newTa);
+                });
+            }
+        }
+        return newCard;
+    }
+
+    function initCardFormatToolbarEvents() {
+        if (!cardFormatToolbar) return;
+        // Impedisce alla toolbar di rubare il focus (e chiudere la tastiera virtuale tablet)
+        cardFormatToolbar.addEventListener('pointerdown', (ev) => {
+            ev.stopPropagation();
+            ev.preventDefault();
+        });
+
+        cardFormatToolbar.querySelectorAll('[data-card-size]').forEach((btn) => {
+            btn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                if (!focusedCardId) return;
+                const card = state.cards.find((c) => c.id === focusedCardId);
+                const el = spatialCardsLayer.querySelector(`[data-card-id="${focusedCardId}"]`);
+                if (!card || !el) return;
+                const nextSize = parseInt(btn.dataset.cardSize, 10) || 16;
+                if ((card.fontSize || 16) === nextSize) return;
+                const before = cloneCards(state.cards);
+                card.fontSize = nextSize;
+                pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
+                applyCardVisualStyle(card, el, el.querySelector('textarea'));
+                positionCardFormatToolbar();
+                if (onScheduleSave) onScheduleSave();
+            });
+        });
+
+        cardFormatToolbar.querySelectorAll('[data-card-color]').forEach((btn) => {
+            btn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                if (!focusedCardId) return;
+                const card = state.cards.find((c) => c.id === focusedCardId);
+                const el = spatialCardsLayer.querySelector(`[data-card-id="${focusedCardId}"]`);
+                if (!card || !el) return;
+                const nextColor = btn.dataset.cardColor || 'ink-auto';
+                const before = cloneCards(state.cards);
+                card.textColor = nextColor;
+                pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
+                applyCardVisualStyle(card, el, el.querySelector('textarea'));
+                syncCardFormatToolbarUI(card);
+                if (onScheduleSave) onScheduleSave();
+            });
+        });
+
+        cardFormatToolbar.querySelectorAll('[data-card-insert]').forEach((btn) => {
+            btn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                applyQuickInsertToFocusedCard(btn.dataset.cardInsert);
+            });
+        });
+
+        // Nascondi toolbar quando si tocca fuori dalla scheda e dalla toolbar stessa
+        document.addEventListener('pointerdown', (ev) => {
+            if (!focusedCardId) return;
+            if (cardFormatToolbar.contains(ev.target)) return;
+            const activeEl = spatialCardsLayer.querySelector(`[data-card-id="${focusedCardId}"]`);
+            if (activeEl && activeEl.contains(ev.target)) return;
+            hideCardFormatToolbar();
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // CONVERSIONE SCRITTURA A MANO -> TESTO (OCR LOCALE DA SELEZIONE LAZO)
+    // ------------------------------------------------------------------------
+    function closeOcrPreviewModal() {
+        ocrPendingContext = null;
+        if (ocrPreviewModal) ocrPreviewModal.classList.add('hidden');
+    }
+
+    function openOcrPreviewModal(recognizedText, confidence, context) {
+        if (!ocrPreviewModal) return;
+        ocrPendingContext = context;
+        ocrSelectedFontSize = 16;
+
+        const ta = document.getElementById('ocr-preview-textarea');
+        const confEl = document.getElementById('ocr-confidence-badge');
+        if (ta) {
+            ta.value = recognizedText || '';
+            ta.style.fontSize = `${ocrSelectedFontSize}px`;
+        }
+        if (confEl) {
+            confEl.textContent = recognizedText
+                ? `AFFIDABILITÀ ${Math.max(1, confidence)}%`
+                : 'NESSUN TESTO RILEVATO';
+        }
+        ocrPreviewModal.querySelectorAll('.ocr-size-btn').forEach((b) => {
+            b.classList.toggle('is-active', parseInt(b.dataset.ocrSize, 10) === ocrSelectedFontSize);
+        });
+        ocrPreviewModal.classList.remove('hidden');
+        if (ta) {
+            setTimeout(() => {
+                ta.focus();
+                ta.setSelectionRange(ta.value.length, ta.value.length);
+            }, 30);
+        }
+    }
+
+    async function startLassoOcrConversion() {
+        if (ocrBusy || state.lasso.selectedIndices.length === 0 || !state.lasso.bbox) return;
+        ocrBusy = true;
+
+        const ocrBtn = lassoActionBar ? lassoActionBar.querySelector('[data-lasso-action="ocr"]') : null;
+        if (ocrBtn) {
+            ocrBtn.disabled = true;
+            ocrBtn.classList.add('is-active');
+        }
+
+        const selectedIndices = [...state.lasso.selectedIndices];
+        const selectedStrokes = selectedIndices.map((i) => state.strokes[i]).filter(Boolean);
+        const bboxCopy = { ...state.lasso.bbox };
+
+        if (onToast) onToast('Lettura scrittura...');
+
+        try {
+            const { text, confidence } = await recognizeHandwriting(selectedStrokes, (m) => {
+                if (m.status === 'loading tesseract core' || m.status === 'loading language traineddata') {
+                    if (onToast) onToast('Inizializzazione motore OCR locale...');
+                }
+            });
+
+            openOcrPreviewModal(text, confidence, {
+                selectedIndices,
+                bbox: bboxCopy
+            });
+        } catch (err) {
+            console.error(err);
+            if (onToast) onToast('Motore OCR non disponibile offline al primo avvio');
+        } finally {
+            ocrBusy = false;
+            if (ocrBtn) {
+                ocrBtn.disabled = false;
+                ocrBtn.classList.remove('is-active');
+            }
+        }
+    }
+
+    function initOcrModalEvents() {
+        if (!ocrPreviewModal) return;
+        const ta = document.getElementById('ocr-preview-textarea');
+        const closeBtn = document.getElementById('btn-close-ocr-modal');
+        const replaceBtn = document.getElementById('btn-ocr-replace');
+        const keepBtn = document.getElementById('btn-ocr-keep');
+        const copyBtn = document.getElementById('btn-ocr-copy');
+
+        if (closeBtn) closeBtn.addEventListener('click', closeOcrPreviewModal);
+        ocrPreviewModal.addEventListener('click', (ev) => {
+            if (ev.target === ocrPreviewModal) closeOcrPreviewModal();
+        });
+
+        ocrPreviewModal.querySelectorAll('.ocr-size-btn').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                ocrSelectedFontSize = parseInt(btn.dataset.ocrSize, 10) || 16;
+                ocrPreviewModal.querySelectorAll('.ocr-size-btn').forEach((b) => {
+                    b.classList.toggle('is-active', b === btn);
+                });
+                if (ta) ta.style.fontSize = `${ocrSelectedFontSize}px`;
+            });
+        });
+
+        // 1. Sostituisci tratti (singolo passo atomico Undo/Redo)
+        if (replaceBtn) {
+            replaceBtn.addEventListener('click', () => {
+                if (!ocrPendingContext) return;
+                const finalText = (ta ? ta.value : '').trim();
+                if (!finalText) {
+                    if (onToast) onToast('Inserisci o correggi il testo prima di confermare');
+                    return;
+                }
+                const { selectedIndices, bbox } = ocrPendingContext;
+                const beforeCards = cloneCards(state.cards);
+                const sortedDesc = [...selectedIndices].sort((a, b) => b - a);
+                const deletedEntries = [];
+                for (const idx of sortedDesc) {
+                    if (state.strokes[idx]) {
+                        deletedEntries.push({ index: idx, stroke: state.strokes[idx] });
+                        state.strokes.splice(idx, 1);
+                    }
+                }
+
+                const cardW = Math.max(220, Math.min(540, Math.round((bbox.maxX - bbox.minX) + 44)));
+                addTextCard({
+                    wx: bbox.minX,
+                    wy: bbox.minY,
+                    width: cardW,
+                    fontSize: ocrSelectedFontSize,
+                    textColor: 'ink-auto',
+                    text: finalText,
+                    recordHistory: false,
+                    focusNew: false
+                });
+
+                pushHistory({
+                    type: 'ocr_replace',
+                    deletedEntries,
+                    beforeCards,
+                    afterCards: cloneCards(state.cards)
+                });
+
+                closeOcrPreviewModal();
+                clearLassoSelection(true);
+                if (onScheduleSave) onScheduleSave();
+                if (onToast) onToast('Tratti convertiti in scheda testo');
+            });
+        }
+
+        // 2. Mantieni entrambi (crea la scheda testo subito sotto i tratti)
+        if (keepBtn) {
+            keepBtn.addEventListener('click', () => {
+                if (!ocrPendingContext) return;
+                const finalText = (ta ? ta.value : '').trim();
+                if (!finalText) {
+                    if (onToast) onToast('Inserisci o correggi il testo prima di confermare');
+                    return;
+                }
+                const { bbox } = ocrPendingContext;
+                const cardW = Math.max(220, Math.min(540, Math.round((bbox.maxX - bbox.minX) + 44)));
+                addTextCard({
+                    wx: bbox.minX,
+                    wy: bbox.maxY + 14 / state.cam.zoom,
+                    width: cardW,
+                    fontSize: ocrSelectedFontSize,
+                    textColor: 'ink-auto',
+                    text: finalText,
+                    recordHistory: true,
+                    focusNew: false
+                });
+                closeOcrPreviewModal();
+                clearLassoSelection(true);
+                if (onToast) onToast('Scheda testo aggiunta sotto i tratti');
+            });
+        }
+
+        // 3. Copia negli appunti
+        if (copyBtn) {
+            copyBtn.addEventListener('click', async () => {
+                const textToCopy = (ta ? ta.value : '').trim();
+                if (!textToCopy) {
+                    if (onToast) onToast('Nessun testo da copiare');
+                    return;
+                }
+                try {
+                    if (navigator.clipboard && navigator.clipboard.writeText) {
+                        await navigator.clipboard.writeText(textToCopy);
+                    } else if (ta) {
+                        ta.select();
+                        document.execCommand('copy');
+                    }
+                    if (onToast) onToast('Testo copiato negli appunti');
+                } catch {
+                    if (onToast) onToast('Impossibile accedere agli appunti');
+                }
+            });
+        }
     }
 
     window.addEventListener('pointermove', (ev) => {
@@ -1732,6 +2241,14 @@ export function createBoardController({
             card.wy = startWy + (ev.clientY - startY) / state.cam.zoom;
             updateSpatialCardsTransform();
         }
+        if (activeCardResize) {
+            const { card, el, ta, startX, startW } = activeCardResize;
+            const nextW = Math.round(Math.max(MIN_CARD_WIDTH, Math.min(MAX_CARD_WIDTH, startW + (ev.clientX - startX) / state.cam.zoom)));
+            card.width = nextW;
+            el.style.width = `${nextW}px`;
+            autoSizeTextarea(ta);
+            if (focusedCardId === card.id) positionCardFormatToolbar();
+        }
     });
 
     function endDomInteractions() {
@@ -1751,6 +2268,15 @@ export function createBoardController({
                 after: cloneCards(state.cards)
             });
             activeCardDrag = null;
+            if (onScheduleSave) onScheduleSave();
+        }
+        if (activeCardResize) {
+            pushHistory({
+                type: 'cards_change',
+                before: activeCardResize.beforeCards,
+                after: cloneCards(state.cards)
+            });
+            activeCardResize = null;
             if (onScheduleSave) onScheduleSave();
         }
     }
@@ -1958,8 +2484,10 @@ export function createBoardController({
             const dupBtn = lassoActionBar.querySelector('[data-lasso-action="duplicate"]');
             const delBtn = lassoActionBar.querySelector('[data-lasso-action="delete"]');
             const pickBtn = lassoActionBar.querySelector('[data-lasso-action="picker"]');
+            const ocrBtn = lassoActionBar.querySelector('[data-lasso-action="ocr"]');
             if (dupBtn) dupBtn.addEventListener('click', (ev) => { ev.stopPropagation(); duplicateLassoSelection(); });
             if (delBtn) delBtn.addEventListener('click', (ev) => { ev.stopPropagation(); deleteLassoSelection(); });
+            if (ocrBtn) ocrBtn.addEventListener('click', (ev) => { ev.stopPropagation(); startLassoOcrConversion(); });
             if (pickBtn) {
                 pickBtn.addEventListener('click', (ev) => {
                     ev.stopPropagation();
@@ -1997,6 +2525,7 @@ export function createBoardController({
         state.paperTheme = themeKey;
         if (workspaceEl) workspaceEl.dataset.paperTheme = themeKey;
         if (onColorChange) onColorChange(state.color, resolveInkColor(state.color, state.paperTheme, false));
+        refreshAllCardsThemeStyle();
         renderInfiniteBoard();
         renderLiveOverlayNow();
     }
@@ -2029,6 +2558,8 @@ export function createBoardController({
 
     function loadNeuron(mem) {
         clearLassoSelection(false);
+        hideCardFormatToolbar();
+        closeOcrPreviewModal();
         clearHistory();
         cancelImageLongPress();
         state.activeStroke = null;
@@ -2063,6 +2594,8 @@ export function createBoardController({
     }
 
     initColorPickerEvents();
+    initCardFormatToolbarEvents();
+    initOcrModalEvents();
     if (workspaceEl) workspaceEl.dataset.paperTheme = state.paperTheme;
 
     return {
@@ -2086,6 +2619,8 @@ export function createBoardController({
         insertImage,
         toggleImageEditMode,
         clearLassoSelection,
+        hideCardFormatToolbar,
+        closeOcrPreviewModal,
         isDrawingActive: () => Boolean(state.activeStroke),
         getState: () => ({
             tool: state.tool,

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'thalam-vault-v14';
+const CACHE_NAME = 'thalam-vault-v15';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -6,11 +6,22 @@ const ASSETS_TO_CACHE = [
   './css/styles.css',
   './js/db.js',
   './js/ink-engine.js',
+  './js/ocr-engine.js',
   './js/brain3d.js',
   './js/board.js',
   './js/pdf-export.js',
   './js/main.js'
 ];
+
+function isCacheableExternalRequest(url) {
+  const host = url.hostname;
+  if (host === 'cdn.jsdelivr.net') return true;
+  if (host === 'fonts.googleapis.com' || host === 'fonts.gstatic.com') return true;
+  if (url.pathname.endsWith('.traineddata.gz') || url.pathname.endsWith('.wasm') || url.pathname.endsWith('.wasm.js')) {
+    return true;
+  }
+  return false;
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -33,11 +44,18 @@ self.addEventListener('fetch', (event) => {
   const reqUrl = new URL(event.request.url);
   if (reqUrl.protocol !== 'http:' && reqUrl.protocol !== 'https:') return;
 
+  const isSameOrigin = reqUrl.origin === self.location.origin;
+  const isExternalCacheable = !isSameOrigin && isCacheableExternalRequest(reqUrl);
+
   event.respondWith(
     caches.match(event.request).then((cached) => {
       if (cached) return cached;
       return fetch(event.request).then((res) => {
-        if (res && res.status === 200 && (res.type === 'basic' || res.type === 'cors')) {
+        const shouldCache = res && (
+          (res.status === 200 && (res.type === 'basic' || res.type === 'cors')) ||
+          (isExternalCacheable && res.type === 'opaque')
+        );
+        if (shouldCache && (isSameOrigin || isExternalCacheable)) {
           const copy = res.clone();
           caches.open(CACHE_NAME).then((c) => c.put(event.request, copy));
         }

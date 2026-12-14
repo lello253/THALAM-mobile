@@ -2,7 +2,7 @@
 // THALAM // EXPORT PDF MULTI-PAGINA A4 (OFFLINE PURO, POLIGONI INK-ENGINE)
 // ============================================================================
 
-import { finalizeStrokeBounds, renderStrokeToContext } from './ink-engine.js';
+import { finalizeStrokeBounds, renderStrokeToContext, resolveInkColor } from './ink-engine.js';
 
 function wrapCanvasTextLines(ctx, text, maxWidth) {
     const rawLines = String(text || '').split('\n');
@@ -176,10 +176,15 @@ export async function exportBoardToPDF({ strokes = [], cards = [], images = [], 
 
         const cardLayouts = [];
         for (const c of cards) {
-            const cw = c.width || 240;
+            const cw = c.width || 245;
+            const fontSize = c.fontSize || 16;
+            const fontWeight = fontSize >= 20 ? '600' : '400';
+            const lineHeight = Math.round(fontSize * 1.42);
+            mCtx.font = `${fontWeight} ${fontSize}px "Plus Jakarta Sans", Inter, sans-serif`;
             const lines = wrapCanvasTextLines(mCtx, c.text || '', cw - 24);
-            const ch = Math.max(64, 34 + lines.length * 18);
-            cardLayouts.push({ card: c, cw, ch, lines });
+            const ch = Math.max(58, 28 + lines.length * lineHeight);
+            const textColor = resolveInkColor(c.textColor || 'ink-auto', 'paper', true);
+            cardLayouts.push({ card: c, cw, ch, lines, fontSize, fontWeight, lineHeight, textColor });
             if (c.wx < minX) minX = c.wx;
             if (c.wy < minY) minY = c.wy;
             if (c.wx + cw > maxX) maxX = c.wx + cw;
@@ -238,9 +243,9 @@ export async function exportBoardToPDF({ strokes = [], cards = [], images = [], 
             });
         }
 
-        // 3. Schede testo spaziali
+        // 3. Schede testo spaziali (rispetta width, fontSize, textColor e Plus Jakarta Sans)
         for (const item of cardLayouts) {
-            const { card, cw, ch, lines } = item;
+            const { card, cw, ch, lines, fontSize, fontWeight, lineHeight, textColor } = item;
             const cx = (card.wx - minX) * scale;
             const cy = (card.wy - minY) * scale;
             const w = cw * scale;
@@ -257,12 +262,12 @@ export async function exportBoardToPDF({ strokes = [], cards = [], images = [], 
             ctx.fill();
             ctx.stroke();
 
-            ctx.fillStyle = '#0f172a';
-            ctx.font = `${13 * scale}px Inter, sans-serif`;
+            ctx.fillStyle = textColor;
+            ctx.font = `${fontWeight} ${fontSize * scale}px "Plus Jakarta Sans", Inter, sans-serif`;
             ctx.textBaseline = 'top';
             const padX = 12 * scale;
             let ty = cy + 12 * scale;
-            const lineH = 18 * scale;
+            const lineH = lineHeight * scale;
 
             for (const line of lines) {
                 ctx.fillText(line, cx + padX, ty);

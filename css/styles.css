@@ -567,26 +567,171 @@ mark.search-hl {
     pointer-events: auto;
     background: var(--card-bg);
     border: 1px solid var(--card-border);
-    border-radius: 15px;
+    border-radius: 16px;
     box-shadow: var(--card-shadow);
-    padding: 0.625rem;
+    padding: 0.65rem 0.85rem 0.75rem 0.85rem;
     display: flex;
     flex-direction: column;
-    gap: 0.25rem;
+    gap: 0.35rem;
+    transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+.spatial-card.is-focused {
+    border-color: rgba(var(--accent-rgb), 0.78);
+    box-shadow:
+        var(--card-shadow),
+        0 0 0 1px rgba(var(--accent-rgb), 0.35);
 }
 .card-drag-bar {
     touch-action: none;
     cursor: grab;
     border-bottom: 1px solid var(--card-divider);
+    opacity: 0.72;
+    transition: opacity 0.16s ease;
+}
+.spatial-card:hover .card-drag-bar,
+.spatial-card.is-focused .card-drag-bar {
+    opacity: 1;
 }
 .card-drag-bar:active { cursor: grabbing; }
 .card-handle-label { color: var(--card-label); }
+
 .spatial-card-textarea {
+    font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 16px;
+    line-height: 1.48;
+    letter-spacing: -0.006em;
     user-select: text;
     color: var(--card-text);
+    overflow: hidden;
+    resize: none;
+    min-height: 28px;
 }
 .spatial-card-textarea::placeholder {
     color: var(--card-placeholder);
+}
+
+/* Maniglie Ridimensionamento Larghezza Scheda Testo */
+.card-resize-right {
+    position: absolute;
+    top: 28px;
+    right: -4px;
+    bottom: 14px;
+    width: 10px;
+    cursor: ew-resize;
+    touch-action: none;
+}
+.card-resize-corner {
+    position: absolute;
+    right: 2px;
+    bottom: 2px;
+    width: 14px;
+    height: 14px;
+    cursor: ew-resize;
+    touch-action: none;
+    border-right: 2px solid var(--card-border);
+    border-bottom: 2px solid var(--card-border);
+    border-bottom-right-radius: 5px;
+    opacity: 0.45;
+    transition: opacity 0.15s ease, border-color 0.15s ease;
+}
+.spatial-card:hover .card-resize-corner,
+.spatial-card.is-focused .card-resize-corner {
+    opacity: 0.95;
+    border-color: var(--accent-primary);
+}
+
+/* Badge Link Sinaptici [[Titolo]] in basso nella scheda */
+.card-wikilinks-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    padding-top: 6px;
+    margin-top: 2px;
+    border-top: 1px solid var(--card-divider);
+}
+.card-wikilink-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 8px;
+    background: rgba(var(--accent-rgb), 0.15);
+    border: 1px solid rgba(var(--accent-rgb), 0.35);
+    color: var(--card-label);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px;
+    cursor: pointer;
+    transition: background 0.15s ease, transform 0.12s ease;
+}
+.card-wikilink-badge:hover {
+    background: rgba(var(--accent-rgb), 0.28);
+    transform: translateY(-1px);
+}
+
+/* Mini-Toolbar Flottante Formattazione Testo (Screen-space) */
+#card-format-toolbar {
+    position: absolute;
+    z-index: 28;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 16px;
+    background: rgba(8, 12, 22, 0.94);
+    border: 1px solid rgba(var(--accent-rgb), 0.40);
+    box-shadow: 0 16px 36px rgba(0, 0, 0, 0.78);
+    max-width: calc(100vw - 24px);
+    overflow-x: auto;
+}
+.fmt-size-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 600;
+    color: #cbd5e1;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.fmt-size-btn:hover { background: rgba(255, 255, 255, 0.14); color: #ffffff; }
+.fmt-size-btn.is-active {
+    background: rgba(var(--accent-rgb), 0.24);
+    border-color: rgba(var(--accent-rgb), 0.70);
+    color: var(--accent-primary);
+}
+.fmt-color-btn {
+    width: 20px !important;
+    height: 20px !important;
+}
+.fmt-action-btn {
+    width: 30px;
+    height: 28px;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #cbd5e1;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+}
+.fmt-action-btn:hover {
+    background: rgba(var(--accent-rgb), 0.22);
+    color: var(--accent-primary);
+}
+
+/* Anteprima OCR */
+.ocr-textarea {
+    font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 16px;
+    line-height: 1.5;
+    resize: vertical;
 }
 
 /* ============================================================================

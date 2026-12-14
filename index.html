@@ -11,7 +11,7 @@
     <link rel="manifest" href="./manifest.json">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="./css/styles.css">
 </head>
 <body>
@@ -205,6 +205,12 @@
                             </svg>
                         </button>
                         <span class="header-divider"></span>
+                        <button type="button" data-lasso-action="ocr" title="Converti scrittura a mano in testo (OCR locale)" class="pill-icon-btn font-mono-code text-11 accent-text">
+                            <svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M4 7V4h16v3"/><path d="M9 20h6"/><path d="M12 4v16"/><path d="m17 15 2 2 4-4"/>
+                            </svg>
+                            <span>Testo</span>
+                        </button>
                         <button type="button" data-lasso-action="duplicate" title="Duplica selezione" class="pill-icon-btn" style="padding:0 7px;">
                             <svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                                 <rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
@@ -215,6 +221,42 @@
                                 <path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/>
                             </svg>
                         </button>
+                    </div>
+
+                    <!-- Mini-Toolbar Formattazione Flottante Scheda Testo -->
+                    <div id="card-format-toolbar" class="hidden liquid-glass">
+                        <div class="flex items-center gap-1">
+                            <button type="button" data-card-size="13" title="Testo piccolo (13px)" class="fmt-size-btn font-mono-code">S</button>
+                            <button type="button" data-card-size="16" title="Testo normale (16px)" class="fmt-size-btn font-mono-code is-active">M</button>
+                            <button type="button" data-card-size="21" title="Titolo / Intestazione (21px)" class="fmt-size-btn font-mono-code">L</button>
+                        </div>
+                        <span class="header-divider"></span>
+                        <div class="flex items-center gap-1-5">
+                            <button type="button" data-card-color="ink-auto" title="Colore Auto (adattivo allo sfondo)" class="palette-swatch swatch-auto fmt-color-btn is-active"></button>
+                            <button type="button" data-card-color="#7dd3fc" title="Ciano Aether" class="palette-swatch fmt-color-btn" style="background:#7dd3fc;"></button>
+                            <button type="button" data-card-color="#c084fc" title="Viola Synapsis" class="palette-swatch fmt-color-btn" style="background:#c084fc;"></button>
+                            <button type="button" data-card-color="#2dd4bf" title="Verde Abyss" class="palette-swatch fmt-color-btn" style="background:#2dd4bf;"></button>
+                            <button type="button" data-card-color="#fbbf24" title="Ambra Solaris" class="palette-swatch fmt-color-btn" style="background:#fbbf24;"></button>
+                            <button type="button" data-card-color="#fb7185" title="Rosa Singularity" class="palette-swatch fmt-color-btn" style="background:#fb7185;"></button>
+                        </div>
+                        <span class="header-divider"></span>
+                        <div class="flex items-center gap-1">
+                            <button type="button" data-card-insert="bullet" title="Inserisci/rimuovi elenco puntato" class="fmt-action-btn">
+                                <svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                                    <line x1="9" y1="6" x2="20" y2="6"/><line x1="9" y1="12" x2="20" y2="12"/><line x1="9" y1="18" x2="20" y2="18"/><circle cx="4" cy="6" r="1" fill="currentColor"/><circle cx="4" cy="12" r="1" fill="currentColor"/><circle cx="4" cy="18" r="1" fill="currentColor"/>
+                                </svg>
+                            </button>
+                            <button type="button" data-card-insert="checklist" title="Inserisci/alterna checklist" class="fmt-action-btn">
+                                <svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                                    <rect x="3" y="5" width="6" height="6" rx="1"/><path d="m3 17 2 2 4-4"/><path d="M13 8h8"/><path d="M13 17h8"/>
+                                </svg>
+                            </button>
+                            <button type="button" data-card-insert="wikilink" title="Inserisci link sinaptico [[Titolo]]" class="fmt-action-btn font-mono-code">
+                                <svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>
+                                </svg>
+                            </button>
+                        </div>
                     </div>
                 </div>
 
@@ -494,6 +536,48 @@
                 </div>
 
             </section>
+        </div>
+    </div>
+
+    <!-- ==========================================================================
+         MODALE ANTEPRIMA OCR (SCRITTURA A MANO -> TESTO)
+         ========================================================================== -->
+    <div id="ocr-preview-modal" class="hidden fixed inset-0 z-50 bg-black-75 flex items-center justify-center p-4">
+        <div class="liquid-glass w-full max-w-xl rounded-3xl border-20 p-5 flex flex-col gap-3" style="background:rgba(8,11,19,0.97);">
+            <div class="flex items-center justify-between border-b-10 pb-2-5">
+                <div>
+                    <div class="flex items-center gap-2">
+                        <span class="text-10 font-mono-code tracking-20 accent-text uppercase">OCR LOCALE // TESSERACT</span>
+                        <span id="ocr-confidence-badge" class="text-9 font-mono-code px-2 py-0-5 rounded bg-glass-10 text-slate-300">PRONTO</span>
+                    </div>
+                    <h3 class="text-sm font-semibold text-white mt-0-5">Converti scrittura in testo</h3>
+                </div>
+                <button id="btn-close-ocr-modal" type="button" class="px-2-5 py-1 rounded-xl bg-glass-10 hover-bg text-xs font-mono-code text-slate-200 cursor-pointer">ESC ✕</button>
+            </div>
+
+            <textarea id="ocr-preview-textarea" rows="5" placeholder="Nessun testo riconosciuto: puoi scriverlo o correggerlo qui..."
+                class="ocr-textarea w-full rounded-2xl bg-glass-5 border-15 p-3-5 text-white focus-border select-text"></textarea>
+
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div class="flex items-center gap-1-5">
+                    <span class="text-10 font-mono-code text-slate-400">DIMENSIONE:</span>
+                    <button type="button" data-ocr-size="13" class="ocr-size-btn fmt-size-btn font-mono-code">S</button>
+                    <button type="button" data-ocr-size="16" class="ocr-size-btn fmt-size-btn font-mono-code is-active">M</button>
+                    <button type="button" data-ocr-size="21" class="ocr-size-btn fmt-size-btn font-mono-code">L</button>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                    <button id="btn-ocr-copy" type="button" class="px-3 py-2 rounded-xl bg-glass-8 hover-bg border-15 text-xs font-mono-code text-slate-200 cursor-pointer">
+                        Copia
+                    </button>
+                    <button id="btn-ocr-keep" type="button" class="px-3 py-2 rounded-xl bg-glass-8 hover-bg border-15 text-xs font-mono-code text-white cursor-pointer">
+                        Mantieni entrambi
+                    </button>
+                    <button id="btn-ocr-replace" type="button" class="liquid-btn px-4 py-2 rounded-xl text-xs font-semibold tracking-wide cursor-pointer">
+                        Sostituisci tratti
+                    </button>
+                </div>
+            </div>
         </div>
     </div>
 

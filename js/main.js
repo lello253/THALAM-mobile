@@ -109,6 +109,10 @@ function switchView(nextView) {
     } else {
         setZenMode(false);
         toggleArchiveDrawer(false);
+        if (boardCtrl) {
+            boardCtrl.hideCardFormatToolbar();
+            boardCtrl.closeOcrPreviewModal();
+        }
         if (brainEngine) {
             brainEngine.setPaused(false);
             brainEngine.resize();
@@ -1646,6 +1650,10 @@ function bindUIEvents() {
             closeSettingsModal();
             toggleSynapsePicker(null, false);
             toggleArchiveDrawer(false);
+            if (boardCtrl) {
+                boardCtrl.hideCardFormatToolbar();
+                boardCtrl.closeOcrPreviewModal();
+            }
             if (appState.zenMode) setZenMode(false);
         }
     });
@@ -1699,11 +1707,30 @@ async function bootstrap() {
         spatialCardsLayer: document.getElementById('spatial-cards-layer'),
         spatialImagesLayer: document.getElementById('spatial-images-layer'),
         lassoActionBar: document.getElementById('lasso-action-bar'),
+        cardFormatToolbar: document.getElementById('card-format-toolbar'),
+        ocrPreviewModal: document.getElementById('ocr-preview-modal'),
         zoomHudEl: document.getElementById('board-hud-zoom'),
         getAppState: () => appState,
         onScheduleSave: scheduleCurrentBoardSave,
         onStrokeCommitPulse: () => { if (brainEngine) brainEngine.triggerPulse(); },
         onToast: showToast,
+        onOpenWikiLink: async (targetTitle) => {
+            const clean = String(targetTitle || '').trim();
+            if (!clean) return;
+            let target = backendNeurons.find((n) => n.title.replace(/_/g, ' ').toLowerCase() === clean.toLowerCase());
+            if (!target) {
+                const active = backendNeurons.find((n) => n.id === appState.activeNeuronId);
+                target = await createNewBoardNote(active ? active.lobe : 'CORTEX_FRONTAL', null, clean, true);
+                if (active && !(active.linked_neurons || []).includes(target.id)) {
+                    active.linked_neurons = [...(active.linked_neurons || []), target.id];
+                    await ThalamDB.putNeuron(active);
+                    rebuildSynapsesFromNeurons();
+                    syncConnectomeAndViews();
+                }
+                return;
+            }
+            focusAndOpenMemory(target);
+        },
         onHistoryChange: ({ canUndo, canRedo }) => {
             const uBtn = document.getElementById('btn-undo');
             const rBtn = document.getElementById('btn-redo');

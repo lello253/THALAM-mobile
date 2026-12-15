@@ -242,10 +242,13 @@
                             <svg style="width:12px;height:12px;flex-shrink:0;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
                         </button>
                         <span class="header-divider"></span>
-                        <div class="flex items-center gap-1">
-                            <button type="button" data-card-size="13" title="Testo piccolo (13px)" class="fmt-size-btn font-mono-code">S</button>
-                            <button type="button" data-card-size="16" title="Testo normale (16px)" class="fmt-size-btn font-mono-code is-active">M</button>
-                            <button type="button" data-card-size="21" title="Titolo / Intestazione (21px)" class="fmt-size-btn font-mono-code">L</button>
+                        <div class="word-size-group" role="group" aria-label="Dimensione carattere">
+                            <button id="btn-card-size-dec" type="button" title="Riduci dimensione carattere" class="word-size-step-btn font-mono-code">−</button>
+                            <button id="btn-card-size-trigger" type="button" title="Scegli o digita dimensione carattere (8–200)" class="word-size-val-btn font-mono-code">
+                                <span id="btn-card-size-label">16</span>
+                                <svg style="width:11px;height:11px;flex-shrink:0;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+                            </button>
+                            <button id="btn-card-size-inc" type="button" title="Aumenta dimensione carattere" class="word-size-step-btn font-mono-code">+</button>
                         </div>
                         <span class="header-divider"></span>
                         <div class="flex items-center gap-1-5">
@@ -303,6 +306,15 @@
                         <button type="button" data-card-font="Space Grotesk" class="font-option-btn" style="font-family:'Space Grotesk',sans-serif;">
                             <span>Space Grotesk</span><span class="font-option-tag">Sci-Fi</span>
                         </button>
+                    </div>
+
+                    <!-- Popover Scala Dimensioni Carattere Stile Word (8–200) -->
+                    <div id="card-size-menu" class="hidden liquid-glass word-size-menu">
+                        <div class="word-size-custom-row">
+                            <input id="card-size-custom-input" type="number" min="8" max="200" step="1" placeholder="8–200" class="word-size-custom-input font-mono-code select-text" aria-label="Dimensione carattere personalizzata">
+                            <button id="btn-card-size-custom-ok" type="button" class="word-size-custom-ok font-mono-code">OK</button>
+                        </div>
+                        <div id="card-size-presets" class="word-size-presets"></div>
                     </div>
                 </div>
 
@@ -597,15 +609,16 @@
          ========================================================================== -->
     <div id="ocr-preview-modal" class="hidden fixed inset-0 z-50 bg-black-75 flex items-center justify-center p-4">
         <div class="liquid-glass w-full max-w-xl rounded-3xl border-20 p-5 flex flex-col gap-3" style="background:rgba(8,11,19,0.97);">
-            <div class="flex items-center justify-between border-b-10 pb-2-5">
-                <div>
-                    <div class="flex items-center gap-2">
-                        <span class="text-10 font-mono-code tracking-20 accent-text uppercase">OCR LOCALE // TESSERACT</span>
+            <div class="flex items-center justify-between gap-2 border-b-10 pb-2-5">
+                <div class="min-w-0">
+                    <div class="flex items-center flex-wrap gap-1-5">
+                        <span id="ocr-engine-badge" class="ocr-engine-badge font-mono-code">OCR Locale</span>
                         <span id="ocr-confidence-badge" class="text-9 font-mono-code px-2 py-0-5 rounded bg-glass-10 text-slate-300">PRONTO</span>
+                        <button id="btn-ocr-switch-engine" type="button" class="hidden ocr-switch-btn font-mono-code">Rileggi con AI Vision</button>
                     </div>
                     <h3 class="text-sm font-semibold text-white mt-0-5">Converti scrittura in testo</h3>
                 </div>
-                <button id="btn-close-ocr-modal" type="button" class="px-2-5 py-1 rounded-xl bg-glass-10 hover-bg text-xs font-mono-code text-slate-200 cursor-pointer">ESC ✕</button>
+                <button id="btn-close-ocr-modal" type="button" class="px-2-5 py-1 rounded-xl bg-glass-10 hover-bg text-xs font-mono-code text-slate-200 cursor-pointer flex-shrink-0">ESC ✕</button>
             </div>
 
             <textarea id="ocr-preview-textarea" rows="5" placeholder="Nessun testo riconosciuto: puoi scriverlo o correggerlo qui..."
@@ -622,11 +635,23 @@
             </div>
 
             <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <div class="flex items-center gap-1-5">
+                <div class="relative flex items-center gap-1-5">
                     <span class="text-10 font-mono-code text-slate-400">DIMENSIONE:</span>
-                    <button type="button" data-ocr-size="13" class="ocr-size-btn fmt-size-btn font-mono-code">S</button>
-                    <button type="button" data-ocr-size="16" class="ocr-size-btn fmt-size-btn font-mono-code is-active">M</button>
-                    <button type="button" data-ocr-size="21" class="ocr-size-btn fmt-size-btn font-mono-code">L</button>
+                    <div class="word-size-group" role="group" aria-label="Dimensione carattere OCR">
+                        <button id="btn-ocr-size-dec" type="button" title="Riduci dimensione" class="word-size-step-btn font-mono-code">−</button>
+                        <button id="btn-ocr-size-trigger" type="button" title="Scegli o digita dimensione (8–200)" class="word-size-val-btn font-mono-code">
+                            <span id="btn-ocr-size-label">16</span>
+                            <svg style="width:11px;height:11px;flex-shrink:0;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+                        </button>
+                        <button id="btn-ocr-size-inc" type="button" title="Aumenta dimensione" class="word-size-step-btn font-mono-code">+</button>
+                    </div>
+                    <div id="ocr-size-menu" class="hidden liquid-glass word-size-menu word-size-menu-ocr">
+                        <div class="word-size-custom-row">
+                            <input id="ocr-size-custom-input" type="number" min="8" max="200" step="1" placeholder="8–200" class="word-size-custom-input font-mono-code select-text" aria-label="Dimensione OCR personalizzata">
+                            <button id="btn-ocr-size-custom-ok" type="button" class="word-size-custom-ok font-mono-code">OK</button>
+                        </div>
+                        <div id="ocr-size-presets" class="word-size-presets"></div>
+                    </div>
                 </div>
 
                 <div class="flex flex-wrap items-center gap-2">
@@ -705,7 +730,29 @@
 
             <div class="space-y-2 pt-2 border-t-10">
                 <div class="flex items-center justify-between gap-2">
-                    <span class="text-11 font-mono-code uppercase tracking-wider text-slate-300 font-semibold">3. Archivio Locale Illimitato (IndexedDB)</span>
+                    <span class="text-11 font-mono-code uppercase tracking-wider text-slate-300 font-semibold">3. Riconoscimento Scrittura (OCR)</span>
+                    <span id="settings-ocr-status" class="text-10 font-mono-code text-slate-400">OCR Locale</span>
+                </div>
+                <div class="p-3 rounded-2xl bg-glass-4 border-1 space-y-2-5">
+                    <div>
+                        <label for="set-gemini-api-key" class="block text-10 font-mono-code text-slate-300 mb-1">GEMINI API KEY (OPZIONALE — PER CORSIVO E FORMULE)</label>
+                        <div class="flex items-center gap-1-5">
+                            <input type="password" id="set-gemini-api-key" autocomplete="off" spellcheck="false" placeholder="AIza..."
+                                class="flex-1 bg-dark-panel border-15 rounded-xl px-3 py-2 text-xs font-mono-code text-white focus-border select-text">
+                            <button id="btn-toggle-gemini-key" type="button" title="Mostra o nascondi API key" class="px-2-5 py-2 rounded-xl bg-glass-8 hover-bg border-15 text-11 font-mono-code text-slate-300 cursor-pointer flex-shrink-0">Mostra</button>
+                        </div>
+                        <p class="text-10 text-slate-400 mt-1">Resta salvata solo sul tuo dispositivo. Se vuota o offline, THALAM usa l'OCR locale.</p>
+                    </div>
+                    <label class="flex items-center justify-between gap-3 cursor-pointer pt-1">
+                        <span class="text-xs text-slate-200">Usa AI Vision quando online</span>
+                        <input type="checkbox" id="set-use-ai-vision" class="ocr-toggle-checkbox">
+                    </label>
+                </div>
+            </div>
+
+            <div class="space-y-2 pt-2 border-t-10">
+                <div class="flex items-center justify-between gap-2">
+                    <span class="text-11 font-mono-code uppercase tracking-wider text-slate-300 font-semibold">4. Archivio Locale Illimitato (IndexedDB)</span>
                     <span id="settings-last-backup-label" class="text-10 font-mono-code text-slate-400">Ultimo backup: —</span>
                 </div>
                 <div class="flex flex-wrap items-center gap-2">

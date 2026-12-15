@@ -1,4 +1,4 @@
-const CACHE_NAME = 'thalam-vault-v18';
+const CACHE_NAME = 'thalam-vault-v19';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -15,7 +15,8 @@ const ASSETS_TO_CACHE = [
 
 function isCacheableExternalRequest(url) {
   const host = url.hostname;
-  if (host === 'cdn.jsdelivr.net') return true;
+  if (host === 'generativelanguage.googleapis.com') return false;
+  if (host === 'cdn.jsdelivr.net' || host === 'tessdata.projectnaptha.com') return true;
   if (host === 'fonts.googleapis.com' || host === 'fonts.gstatic.com') return true;
   if (url.pathname.endsWith('.traineddata.gz') || url.pathname.endsWith('.wasm') || url.pathname.endsWith('.wasm.js')) {
     return true;
@@ -43,6 +44,7 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const reqUrl = new URL(event.request.url);
   if (reqUrl.protocol !== 'http:' && reqUrl.protocol !== 'https:') return;
+  if (reqUrl.hostname === 'generativelanguage.googleapis.com') return;
 
   const isSameOrigin = reqUrl.origin === self.location.origin;
   const isExternalCacheable = !isSameOrigin && isCacheableExternalRequest(reqUrl);

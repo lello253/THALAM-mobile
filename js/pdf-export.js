@@ -178,18 +178,23 @@ export async function exportBoardToPDF({ strokes = [], cards = [], images = [], 
         const cardLayouts = [];
         for (const c of cards) {
             if (!c.text || !c.text.trim()) continue;
-            const cw = c.width || 260;
-            const fontSize = c.fontSize || 16;
+            const fontSize = Math.max(8, Math.min(200, Math.round(Number(c.fontSize) || 16)));
+            const cw = Math.max(160, Math.min(1400, Number(c.width) || 260));
             const fontFamily = c.fontFamily || 'Plus Jakarta Sans';
-            const lineHeight = Math.round(fontSize * 1.42);
+            const lineHeight = Math.round(fontSize * 1.32);
             mCtx.font = getCanvasFontSpec(fontFamily, fontSize, 1);
             const lines = wrapCanvasTextLines(mCtx, c.text || '', cw);
+            let actualMaxLineW = cw;
+            for (const line of lines) {
+                const lw = mCtx.measureText(line).width;
+                if (lw > actualMaxLineW) actualMaxLineW = lw;
+            }
             const ch = Math.max(lineHeight, lines.length * lineHeight);
             const textColor = resolveInkColor(c.textColor || 'ink-auto', 'paper', true);
-            cardLayouts.push({ card: c, cw, ch, lines, fontSize, fontFamily, lineHeight, textColor });
+            cardLayouts.push({ card: c, cw: actualMaxLineW, ch, lines, fontSize, fontFamily, lineHeight, textColor });
             if (c.wx < minX) minX = c.wx;
             if (c.wy < minY) minY = c.wy;
-            if (c.wx + cw > maxX) maxX = c.wx + cw;
+            if (c.wx + actualMaxLineW > maxX) maxX = c.wx + actualMaxLineW;
             if (c.wy + ch > maxY) maxY = c.wy + ch;
         }
 

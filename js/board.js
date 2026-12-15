@@ -27,7 +27,41 @@ const MIN_BOARD_ZOOM = 0.25; // 25%
 const MAX_HISTORY = 60;
 const IMAGE_LONG_PRESS_MS = 420;
 const MIN_TEXT_WIDTH = 160;
-const MAX_TEXT_WIDTH = 680;
+const MAX_TEXT_WIDTH = 1400;
+const MIN_FONT_SIZE = 8;
+const MAX_FONT_SIZE = 200;
+const FONT_SIZE_STEPS = [8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 42, 48, 56, 64, 72, 96];
+
+function clampFontSize(val) {
+    const num = Math.round(Number(val));
+    if (!Number.isFinite(num)) return 16;
+    return Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, num));
+}
+
+function getPrevFontSizeStep(current) {
+    const cur = clampFontSize(current);
+    for (let i = FONT_SIZE_STEPS.length - 1; i >= 0; i--) {
+        if (FONT_SIZE_STEPS[i] < cur) return FONT_SIZE_STEPS[i];
+    }
+    return MIN_FONT_SIZE;
+}
+
+function getNextFontSizeStep(current) {
+    const cur = clampFontSize(current);
+    for (let i = 0; i < FONT_SIZE_STEPS.length; i++) {
+        if (FONT_SIZE_STEPS[i] > cur) return FONT_SIZE_STEPS[i];
+    }
+    return Math.min(MAX_FONT_SIZE, cur + 12);
+}
+
+function computeAutoExpandedWidth(currentWidth, fontSize) {
+    const base = Number(currentWidth) || 260;
+    const minRecommended = Math.round(fontSize * 6);
+    if (base < minRecommended) {
+        return Math.min(1200, Math.max(MIN_TEXT_WIDTH, minRecommended));
+    }
+    return Math.max(MIN_TEXT_WIDTH, Math.min(MAX_TEXT_WIDTH, base));
+}
 
 const ICON_GRIP_SVG = `<svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="6" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="18" r="1"/></svg>`;
 const ICON_CHECK_SVG = `<svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>`;
@@ -283,6 +317,8 @@ export function createBoardController({
     let ocrSelectedFontSize = 16;
     let ocrSelectedFontFamily = 'Plus Jakarta Sans';
     let ocrBusy = false;
+    let lastPreferredFontSize = 16;
+    let suppressInlineBlur = false;
 
     // Singolo editor trasparente riutilizzabile + barra wikilinks per testo selezionato
     let inlineTextareaEl = null;
@@ -309,7 +345,11 @@ export function createBoardController({
             renderSelectedTextWikiLinks(card);
             if (onScheduleSave) onScheduleSave();
         });
-        ta.addEventListener('blur', () => {
+        ta.addEventListener('blur', (ev) => {
+            const sizeMenu = document.getElementById('card-size-menu');
+            if (suppressInlineBlur || (sizeMenu && ev.relatedTarget && sizeMenu.contains(ev.relatedTarget))) {
+                return;
+            }
             commitInlineTextEdit();
         });
         ta.addEventListener('keydown', (ev) => {
@@ -367,10 +407,10 @@ export function createBoardController({
     // LAYOUT & RENDERING TESTO LIBERO SU CANVAS
     // ------------------------------------------------------------------------
     function measureTextCardLayout(card) {
-        const width = card.width || 260;
-        const fontSize = card.fontSize || 16;
+        const fontSize = clampFontSize(card.fontSize || 16);
+        const width = Math.max(MIN_TEXT_WIDTH, Math.min(MAX_TEXT_WIDTH, card.width || 260));
         const fontFamily = card.fontFamily || 'Plus Jakarta Sans';
-        const lineHeight = Math.round(fontSize * 1.42);
+        const lineHeight = Math.round(fontSize * 1.32);
         measureCtx.font = getCanvasFontSpec(fontFamily, fontSize, 1);
         const lines = wrapTextLinesForCanvas(measureCtx, card.text || '', width);
         const height = Math.max(lineHeight, lines.length * lineHeight);
@@ -468,20 +508,20 @@ export function createBoardController({
         if (!card) return;
 
         const sp = worldToScreen(card.wx, card.wy);
-        const fontSize = card.fontSize || 16;
+        const fontSize = clampFontSize(card.fontSize || 16);
         const fontFamily = card.fontFamily || 'Plus Jakarta Sans';
         const resolved = resolveInkColor(card.textColor || 'ink-auto', state.paperTheme, false);
 
         inlineTextareaEl.style.left = `${sp.x}px`;
         inlineTextareaEl.style.top = `${sp.y}px`;
-        inlineTextareaEl.style.width = `${card.width || 260}px`;
+        inlineTextareaEl.style.width = `${Math.max(MIN_TEXT_WIDTH, Math.min(MAX_TEXT_WIDTH, card.width || 260))}px`;
         inlineTextareaEl.style.transform = `scale(${state.cam.zoom})`;
         inlineTextareaEl.style.fontFamily = getTextFontStack(fontFamily);
         inlineTextareaEl.style.fontSize = `${fontSize}px`;
         inlineTextareaEl.style.fontWeight = fontFamily === 'Caveat'
             ? (fontSize >= 20 ? '700' : '500')
             : (fontSize >= 20 ? '600' : '400');
-        inlineTextareaEl.style.lineHeight = `${Math.round(fontSize * 1.42)}px`;
+        inlineTextareaEl.style.lineHeight = `${Math.round(fontSize * 1.32)}px`;
         inlineTextareaEl.style.color = resolved;
         autoSizeInlineTextarea();
     }
@@ -614,13 +654,22 @@ export function createBoardController({
 
     function syncCardFormatToolbarUI(card) {
         if (!cardFormatToolbar || !card) return;
-        const curSize = card.fontSize || 16;
+        const curSize = clampFontSize(card.fontSize || 16);
         const curColor = (card.textColor || 'ink-auto').toLowerCase();
         const curFont = card.fontFamily || 'Plus Jakarta Sans';
 
-        cardFormatToolbar.querySelectorAll('[data-card-size]').forEach((btn) => {
-            btn.classList.toggle('is-active', parseInt(btn.dataset.cardSize, 10) === curSize);
-        });
+        const sizeLbl = document.getElementById('btn-card-size-label');
+        if (sizeLbl) sizeLbl.textContent = String(curSize);
+        const customSizeInp = document.getElementById('card-size-custom-input');
+        if (customSizeInp && document.activeElement !== customSizeInp) {
+            customSizeInp.value = String(curSize);
+        }
+        const sizePresets = document.getElementById('card-size-presets');
+        if (sizePresets) {
+            sizePresets.querySelectorAll('[data-preset-size]').forEach((btn) => {
+                btn.classList.toggle('is-active', parseInt(btn.dataset.presetSize, 10) === curSize);
+            });
+        }
         cardFormatToolbar.querySelectorAll('[data-card-color]').forEach((btn) => {
             btn.classList.toggle('is-active', btn.dataset.cardColor.toLowerCase() === curColor);
         });
@@ -667,9 +716,12 @@ export function createBoardController({
     }
 
     function hideCardFormatToolbar() {
+        suppressInlineBlur = false;
         if (cardFormatToolbar) cardFormatToolbar.classList.add('hidden');
         const fontMenu = document.getElementById('card-font-menu');
         if (fontMenu) fontMenu.classList.add('hidden');
+        const sizeMenu = document.getElementById('card-size-menu');
+        if (sizeMenu) sizeMenu.classList.add('hidden');
         if (selectedWikilinksEl) selectedWikilinksEl.classList.add('hidden');
     }
 
@@ -735,12 +787,16 @@ export function createBoardController({
 
     function addTextCard(customOpts = {}) {
         const before = cloneCards(state.cards);
+        const fontSize = clampFontSize(
+            customOpts.fontSize !== undefined ? customOpts.fontSize : lastPreferredFontSize
+        );
+        const width = computeAutoExpandedWidth(customOpts.width || 280, fontSize);
         const newCard = {
             id: 'c_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 4),
             wx: customOpts.wx !== undefined ? customOpts.wx : state.cam.x - 130,
             wy: customOpts.wy !== undefined ? customOpts.wy : state.cam.y - 24,
-            width: Math.max(MIN_TEXT_WIDTH, Math.min(MAX_TEXT_WIDTH, customOpts.width || 280)),
-            fontSize: customOpts.fontSize || 16,
+            width,
+            fontSize,
             fontFamily: customOpts.fontFamily || 'Plus Jakarta Sans',
             textColor: customOpts.textColor || 'ink-auto',
             text: customOpts.text || ''
@@ -758,6 +814,44 @@ export function createBoardController({
         return newCard;
     }
 
+    function applyCardFontSize(nextSize) {
+        const card = getActiveTextCard();
+        if (!card) return;
+        const clamped = clampFontSize(nextSize);
+        lastPreferredFontSize = clamped;
+
+        const prevSize = clampFontSize(card.fontSize || 16);
+        const nextWidth = computeAutoExpandedWidth(card.width, clamped);
+        if (prevSize === clamped && (card.width || 260) === nextWidth) {
+            syncCardFormatToolbarUI(card);
+            return;
+        }
+
+        const before = cloneCards(state.cards);
+        card.fontSize = clamped;
+        card.width = nextWidth;
+        pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
+        if (state.textSelection.editingId === card.id) syncInlineTextareaTransform();
+        else renderInfiniteBoard();
+        syncCardFormatToolbarUI(card);
+        positionCardFormatToolbar();
+        renderLiveOverlayNow();
+        if (onScheduleSave) onScheduleSave();
+    }
+
+    function renderFontSizePresetButtons(containerEl, activeSize, onSelect) {
+        if (!containerEl) return;
+        containerEl.innerHTML = FONT_SIZE_STEPS.map((sz) => `
+            <button type="button" data-preset-size="${sz}" class="word-size-preset-btn ${sz === activeSize ? 'is-active' : ''}">${sz}</button>
+        `).join('');
+        containerEl.querySelectorAll('[data-preset-size]').forEach((btn) => {
+            btn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                onSelect(parseInt(btn.dataset.presetSize, 10));
+            });
+        });
+    }
+
     function initCardFormatToolbarEvents() {
         if (!cardFormatToolbar) return;
 
@@ -769,6 +863,14 @@ export function createBoardController({
 
         const fontBtn = document.getElementById('btn-card-font');
         const fontMenu = document.getElementById('card-font-menu');
+        const sizeMenu = document.getElementById('card-size-menu');
+        const sizeDecBtn = document.getElementById('btn-card-size-dec');
+        const sizeIncBtn = document.getElementById('btn-card-size-inc');
+        const sizeTriggerBtn = document.getElementById('btn-card-size-trigger');
+        const sizeCustomInp = document.getElementById('card-size-custom-input');
+        const sizeCustomOk = document.getElementById('btn-card-size-custom-ok');
+        const sizePresetsEl = document.getElementById('card-size-presets');
+
         if (fontMenu) {
             fontMenu.addEventListener('pointerdown', (ev) => {
                 ev.stopPropagation();
@@ -799,6 +901,7 @@ export function createBoardController({
         if (fontBtn && fontMenu) {
             fontBtn.addEventListener('click', (ev) => {
                 ev.stopPropagation();
+                if (sizeMenu) sizeMenu.classList.add('hidden');
                 const isOpen = !fontMenu.classList.contains('hidden');
                 if (isOpen) {
                     fontMenu.classList.add('hidden');
@@ -816,24 +919,116 @@ export function createBoardController({
             });
         }
 
-        cardFormatToolbar.querySelectorAll('[data-card-size]').forEach((btn) => {
-            btn.addEventListener('click', (ev) => {
+        // Controllo Dimensione Font Stile Word (- / valore ▾ / + + popover preset + input 8-200)
+        if (sizePresetsEl) {
+            renderFontSizePresetButtons(sizePresetsEl, 16, (sz) => {
+                applyCardFontSize(sz);
+                if (sizeMenu) sizeMenu.classList.add('hidden');
+                suppressInlineBlur = false;
+                if (state.textSelection.editingId && inlineTextareaEl) inlineTextareaEl.focus();
+            });
+        }
+
+        if (sizeMenu) {
+            sizeMenu.addEventListener('pointerdown', (ev) => {
+                ev.stopPropagation();
+                if (ev.target === sizeCustomInp) {
+                    suppressInlineBlur = true;
+                } else {
+                    ev.preventDefault();
+                }
+            });
+        }
+
+        const commitCardCustomSize = () => {
+            if (!sizeCustomInp) return;
+            const raw = parseInt(sizeCustomInp.value, 10);
+            if (Number.isFinite(raw)) {
+                applyCardFontSize(raw);
+            }
+            if (sizeMenu) sizeMenu.classList.add('hidden');
+            suppressInlineBlur = false;
+            if (state.textSelection.editingId && inlineTextareaEl) {
+                inlineTextareaEl.focus();
+            }
+        };
+
+        if (sizeCustomInp) {
+            sizeCustomInp.addEventListener('focus', () => {
+                suppressInlineBlur = true;
+            });
+            sizeCustomInp.addEventListener('keydown', (ev) => {
+                ev.stopPropagation();
+                if (ev.key === 'Enter') {
+                    ev.preventDefault();
+                    commitCardCustomSize();
+                } else if (ev.key === 'Escape') {
+                    ev.preventDefault();
+                    if (sizeMenu) sizeMenu.classList.add('hidden');
+                    suppressInlineBlur = false;
+                    if (state.textSelection.editingId && inlineTextareaEl) inlineTextareaEl.focus();
+                }
+            });
+            sizeCustomInp.addEventListener('blur', () => {
+                setTimeout(() => { suppressInlineBlur = false; }, 120);
+            });
+        }
+        if (sizeCustomOk) {
+            sizeCustomOk.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                commitCardCustomSize();
+            });
+        }
+
+        if (sizeDecBtn) {
+            sizeDecBtn.addEventListener('click', (ev) => {
                 ev.stopPropagation();
                 const card = getActiveTextCard();
                 if (!card) return;
-                const nextSize = parseInt(btn.dataset.cardSize, 10) || 16;
-                if ((card.fontSize || 16) === nextSize) return;
-                const before = cloneCards(state.cards);
-                card.fontSize = nextSize;
-                pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
-                if (state.textSelection.editingId === card.id) syncInlineTextareaTransform();
-                else renderInfiniteBoard();
-                syncCardFormatToolbarUI(card);
-                positionCardFormatToolbar();
-                renderLiveOverlayNow();
-                if (onScheduleSave) onScheduleSave();
+                applyCardFontSize(getPrevFontSizeStep(card.fontSize || 16));
             });
-        });
+        }
+
+        if (sizeIncBtn) {
+            sizeIncBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                const card = getActiveTextCard();
+                if (!card) return;
+                applyCardFontSize(getNextFontSizeStep(card.fontSize || 16));
+            });
+        }
+
+        if (sizeTriggerBtn && sizeMenu) {
+            sizeTriggerBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                if (fontMenu) fontMenu.classList.add('hidden');
+                const isOpen = !sizeMenu.classList.contains('hidden');
+                if (isOpen) {
+                    sizeMenu.classList.add('hidden');
+                    suppressInlineBlur = false;
+                    return;
+                }
+                const card = getActiveTextCard();
+                const curSize = clampFontSize(card ? (card.fontSize || 16) : 16);
+                if (sizeCustomInp) sizeCustomInp.value = String(curSize);
+                if (sizePresetsEl) {
+                    sizePresetsEl.querySelectorAll('[data-preset-size]').forEach((b) => {
+                        b.classList.toggle('is-active', parseInt(b.dataset.presetSize, 10) === curSize);
+                    });
+                }
+
+                const trigRect = sizeTriggerBtn.getBoundingClientRect();
+                const wsRect = workspaceEl.getBoundingClientRect();
+                sizeMenu.classList.remove('hidden');
+                const menuW = sizeMenu.offsetWidth || 152;
+                const menuH = sizeMenu.offsetHeight || 260;
+                const left = Math.max(12, Math.min(infW - menuW - 12, (trigRect.left - wsRect.left) - 36));
+                let top = (trigRect.bottom - wsRect.top) + 8;
+                if (top + menuH > infH - 12) top = Math.max(60, (trigRect.top - wsRect.top) - menuH - 8);
+                sizeMenu.style.left = `${left}px`;
+                sizeMenu.style.top = `${top}px`;
+            });
+        }
 
         cardFormatToolbar.querySelectorAll('[data-card-color]').forEach((btn) => {
             btn.addEventListener('click', (ev) => {
@@ -1600,30 +1795,89 @@ export function createBoardController({
 
     function closeOcrPreviewModal() {
         ocrPendingContext = null;
+        const ocrSizeMenu = document.getElementById('ocr-size-menu');
+        if (ocrSizeMenu) ocrSizeMenu.classList.add('hidden');
         if (ocrPreviewModal) ocrPreviewModal.classList.add('hidden');
     }
 
-    function openOcrPreviewModal(recognizedText, confidence, context) {
+    function syncOcrFontSizeUI(size) {
+        ocrSelectedFontSize = clampFontSize(size);
+        const ta = document.getElementById('ocr-preview-textarea');
+        const lbl = document.getElementById('btn-ocr-size-label');
+        const customInp = document.getElementById('ocr-size-custom-input');
+        const presetsEl = document.getElementById('ocr-size-presets');
+        if (lbl) lbl.textContent = String(ocrSelectedFontSize);
+        if (customInp && document.activeElement !== customInp) {
+            customInp.value = String(ocrSelectedFontSize);
+        }
+        if (presetsEl) {
+            presetsEl.querySelectorAll('[data-preset-size]').forEach((b) => {
+                b.classList.toggle('is-active', parseInt(b.dataset.presetSize, 10) === ocrSelectedFontSize);
+            });
+        }
+        if (ta) {
+            // In anteprima limita il rendering visivo a 44px per restare editabile nella modale,
+            // applicando poi la misura esatta (fino a 200px) sulla lavagna.
+            ta.style.fontSize = `${Math.min(44, ocrSelectedFontSize)}px`;
+        }
+    }
+
+    function openOcrPreviewModal(ocrResult, context, { preserveStyle = false } = {}) {
         if (!ocrPreviewModal) return;
-        ocrPendingContext = context;
-        ocrSelectedFontSize = 16;
-        ocrSelectedFontFamily = 'Plus Jakarta Sans';
+        const recognizedText = ocrResult?.text || '';
+        const confidence = ocrResult?.confidence || 0;
+        const engine = ocrResult?.engine || 'local';
+        const fallbackUsed = Boolean(ocrResult?.fallbackUsed);
+
+        ocrPendingContext = { ...context, engine, fallbackUsed };
+        if (!preserveStyle) {
+            ocrSelectedFontSize = lastPreferredFontSize;
+            ocrSelectedFontFamily = 'Plus Jakarta Sans';
+        }
 
         const ta = document.getElementById('ocr-preview-textarea');
         const confEl = document.getElementById('ocr-confidence-badge');
+        const engEl = document.getElementById('ocr-engine-badge');
+        const switchBtn = document.getElementById('btn-ocr-switch-engine');
+        const ocrPrefs = (getAppState && getAppState().ocrPrefs) || {};
+        const hasApiKey = Boolean(ocrPrefs.geminiApiKey && ocrPrefs.geminiApiKey.trim());
+
         if (ta) {
-            ta.value = recognizedText || '';
-            ta.style.fontSize = `${ocrSelectedFontSize}px`;
+            ta.value = recognizedText;
             ta.style.fontFamily = getTextFontStack(ocrSelectedFontFamily);
         }
-        if (confEl) {
-            confEl.textContent = recognizedText
-                ? `AFFIDABILITÀ ${Math.max(1, confidence)}%`
-                : 'NESSUN TESTO RILEVATO';
+        syncOcrFontSizeUI(ocrSelectedFontSize);
+
+        if (engEl) {
+            engEl.textContent = engine === 'ai-vision' ? 'AI Vision' : 'OCR Locale';
+            engEl.classList.toggle('is-ai', engine === 'ai-vision');
         }
-        ocrPreviewModal.querySelectorAll('.ocr-size-btn').forEach((b) => {
-            b.classList.toggle('is-active', parseInt(b.dataset.ocrSize, 10) === ocrSelectedFontSize);
-        });
+        if (confEl) {
+            if (fallbackUsed) {
+                confEl.textContent = recognizedText
+                    ? `FALLBACK LOCALE · ${Math.max(1, confidence)}%`
+                    : 'FALLBACK LOCALE · NESSUN TESTO';
+            } else if (engine === 'ai-vision') {
+                confEl.textContent = recognizedText ? 'GEMINI 2.5 FLASH' : 'NESSUN TESTO RILEVATO';
+            } else {
+                confEl.textContent = recognizedText
+                    ? `AFFIDABILITÀ ${Math.max(1, confidence)}%`
+                    : 'NESSUN TESTO RILEVATO';
+            }
+        }
+        if (switchBtn) {
+            if (hasApiKey) {
+                switchBtn.classList.remove('hidden');
+                switchBtn.disabled = false;
+                switchBtn.dataset.targetEngine = engine === 'ai-vision' ? 'local' : 'ai-vision';
+                switchBtn.textContent = engine === 'ai-vision'
+                    ? 'Rileggi con OCR Locale'
+                    : 'Rileggi con AI Vision';
+            } else {
+                switchBtn.classList.add('hidden');
+            }
+        }
+
         ocrPreviewModal.querySelectorAll('.ocr-font-btn').forEach((b) => {
             b.classList.toggle('is-active', b.dataset.ocrFont === ocrSelectedFontFamily);
         });
@@ -1636,30 +1890,62 @@ export function createBoardController({
         }
     }
 
-    async function startLassoOcrConversion() {
-        if (ocrBusy || state.lasso.selectedIndices.length === 0 || !state.lasso.bbox) return;
-        ocrBusy = true;
+    async function startLassoOcrConversion(forceEngine = 'auto', rerunContext = null) {
+        if (ocrBusy) return;
 
+        let selectedIndices;
+        let selectedStrokes;
+        let bboxCopy;
+
+        if (rerunContext) {
+            selectedIndices = rerunContext.selectedIndices;
+            selectedStrokes = rerunContext.selectedStrokes;
+            bboxCopy = rerunContext.bbox;
+        } else {
+            if (state.lasso.selectedIndices.length === 0 || !state.lasso.bbox) return;
+            selectedIndices = [...state.lasso.selectedIndices];
+            selectedStrokes = selectedIndices.map((i) => state.strokes[i]).filter(Boolean);
+            bboxCopy = { ...state.lasso.bbox };
+        }
+
+        ocrBusy = true;
         const ocrBtn = lassoActionBar ? lassoActionBar.querySelector('[data-lasso-action="ocr"]') : null;
+        const switchBtn = document.getElementById('btn-ocr-switch-engine');
         if (ocrBtn) {
             ocrBtn.disabled = true;
             ocrBtn.classList.add('is-active');
         }
+        if (switchBtn) switchBtn.disabled = true;
 
-        const selectedIndices = [...state.lasso.selectedIndices];
-        const selectedStrokes = selectedIndices.map((i) => state.strokes[i]).filter(Boolean);
-        const bboxCopy = { ...state.lasso.bbox };
+        const ocrPrefs = (getAppState && getAppState().ocrPrefs) || {};
+        const apiKey = String(ocrPrefs.geminiApiKey || '').trim();
+        const useAiVision = Boolean(ocrPrefs.useAiVision);
+        const willTryAi =
+            forceEngine === 'ai-vision'
+                ? Boolean(apiKey)
+                : (forceEngine !== 'local' && Boolean(apiKey) && useAiVision && navigator.onLine);
 
-        if (onToast) onToast('Lettura scrittura...');
+        if (onToast) {
+            onToast(willTryAi ? 'AI Vision: lettura scrittura...' : 'Lettura scrittura (OCR locale)...');
+        }
 
         try {
-            const { text, confidence } = await recognizeHandwriting(selectedStrokes, (m) => {
-                if (m.status === 'loading tesseract core' || m.status === 'loading language traineddata') {
-                    if (onToast) onToast('Inizializzazione motore OCR locale...');
+            const result = await recognizeHandwriting(selectedStrokes, {
+                apiKey,
+                useAiVision,
+                forceEngine,
+                onProgress: (m) => {
+                    if (m.status === 'loading tesseract core' || m.status === 'loading language traineddata') {
+                        if (onToast) onToast('Inizializzazione motore OCR locale...');
+                    }
                 }
             });
 
-            openOcrPreviewModal(text, confidence, { selectedIndices, bbox: bboxCopy });
+            openOcrPreviewModal(
+                result,
+                { selectedIndices, selectedStrokes, bbox: bboxCopy },
+                { preserveStyle: Boolean(rerunContext) }
+            );
         } catch (err) {
             console.error(err);
             if (onToast) onToast('Motore OCR non disponibile offline al primo avvio');
@@ -1669,6 +1955,7 @@ export function createBoardController({
                 ocrBtn.disabled = false;
                 ocrBtn.classList.remove('is-active');
             }
+            if (switchBtn) switchBtn.disabled = false;
         }
     }
 
@@ -1679,21 +1966,95 @@ export function createBoardController({
         const replaceBtn = document.getElementById('btn-ocr-replace');
         const keepBtn = document.getElementById('btn-ocr-keep');
         const copyBtn = document.getElementById('btn-ocr-copy');
+        const switchBtn = document.getElementById('btn-ocr-switch-engine');
+        const ocrSizeDec = document.getElementById('btn-ocr-size-dec');
+        const ocrSizeInc = document.getElementById('btn-ocr-size-inc');
+        const ocrSizeTrigger = document.getElementById('btn-ocr-size-trigger');
+        const ocrSizeMenu = document.getElementById('ocr-size-menu');
+        const ocrSizePresets = document.getElementById('ocr-size-presets');
+        const ocrSizeCustomInp = document.getElementById('ocr-size-custom-input');
+        const ocrSizeCustomOk = document.getElementById('btn-ocr-size-custom-ok');
 
         if (closeBtn) closeBtn.addEventListener('click', closeOcrPreviewModal);
         ocrPreviewModal.addEventListener('click', (ev) => {
-            if (ev.target === ocrPreviewModal) closeOcrPreviewModal();
+            if (ev.target === ocrPreviewModal) {
+                closeOcrPreviewModal();
+                return;
+            }
+            if (
+                ocrSizeMenu &&
+                !ocrSizeMenu.classList.contains('hidden') &&
+                !ocrSizeMenu.contains(ev.target) &&
+                ocrSizeTrigger &&
+                !ocrSizeTrigger.contains(ev.target)
+            ) {
+                ocrSizeMenu.classList.add('hidden');
+            }
         });
 
-        ocrPreviewModal.querySelectorAll('.ocr-size-btn').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                ocrSelectedFontSize = parseInt(btn.dataset.ocrSize, 10) || 16;
-                ocrPreviewModal.querySelectorAll('.ocr-size-btn').forEach((b) => {
-                    b.classList.toggle('is-active', b === btn);
-                });
-                if (ta) ta.style.fontSize = `${ocrSelectedFontSize}px`;
+        if (switchBtn) {
+            switchBtn.addEventListener('click', () => {
+                if (!ocrPendingContext || ocrBusy) return;
+                const target = switchBtn.dataset.targetEngine || 'local';
+                startLassoOcrConversion(target, ocrPendingContext);
             });
-        });
+        }
+
+        if (ocrSizePresets) {
+            renderFontSizePresetButtons(ocrSizePresets, 16, (sz) => {
+                syncOcrFontSizeUI(sz);
+                lastPreferredFontSize = ocrSelectedFontSize;
+                if (ocrSizeMenu) ocrSizeMenu.classList.add('hidden');
+            });
+        }
+        if (ocrSizeDec) {
+            ocrSizeDec.addEventListener('click', () => {
+                syncOcrFontSizeUI(getPrevFontSizeStep(ocrSelectedFontSize));
+                lastPreferredFontSize = ocrSelectedFontSize;
+            });
+        }
+        if (ocrSizeInc) {
+            ocrSizeInc.addEventListener('click', () => {
+                syncOcrFontSizeUI(getNextFontSizeStep(ocrSelectedFontSize));
+                lastPreferredFontSize = ocrSelectedFontSize;
+            });
+        }
+        if (ocrSizeTrigger && ocrSizeMenu) {
+            ocrSizeTrigger.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                ocrSizeMenu.classList.toggle('hidden');
+                if (!ocrSizeMenu.classList.contains('hidden') && ocrSizeCustomInp) {
+                    ocrSizeCustomInp.value = String(ocrSelectedFontSize);
+                }
+            });
+        }
+        const commitOcrCustomSize = () => {
+            if (!ocrSizeCustomInp) return;
+            const raw = parseInt(ocrSizeCustomInp.value, 10);
+            if (Number.isFinite(raw)) {
+                syncOcrFontSizeUI(raw);
+                lastPreferredFontSize = ocrSelectedFontSize;
+            }
+            if (ocrSizeMenu) ocrSizeMenu.classList.add('hidden');
+        };
+        if (ocrSizeCustomInp) {
+            ocrSizeCustomInp.addEventListener('keydown', (ev) => {
+                ev.stopPropagation();
+                if (ev.key === 'Enter') {
+                    ev.preventDefault();
+                    commitOcrCustomSize();
+                } else if (ev.key === 'Escape') {
+                    ev.preventDefault();
+                    if (ocrSizeMenu) ocrSizeMenu.classList.add('hidden');
+                }
+            });
+        }
+        if (ocrSizeCustomOk) {
+            ocrSizeCustomOk.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                commitOcrCustomSize();
+            });
+        }
 
         ocrPreviewModal.querySelectorAll('.ocr-font-btn').forEach((btn) => {
             btn.addEventListener('click', () => {
@@ -1725,7 +2086,9 @@ export function createBoardController({
                     }
                 }
 
-                const textW = Math.max(220, Math.min(540, Math.round((bbox.maxX - bbox.minX) + 40)));
+                lastPreferredFontSize = ocrSelectedFontSize;
+                const baseW = Math.max(220, Math.min(540, Math.round((bbox.maxX - bbox.minX) + 40)));
+                const textW = computeAutoExpandedWidth(baseW, ocrSelectedFontSize);
                 addTextCard({
                     wx: bbox.minX,
                     wy: bbox.minY,
@@ -1762,7 +2125,9 @@ export function createBoardController({
                     return;
                 }
                 const { bbox } = ocrPendingContext;
-                const textW = Math.max(220, Math.min(540, Math.round((bbox.maxX - bbox.minX) + 40)));
+                lastPreferredFontSize = ocrSelectedFontSize;
+                const baseW = Math.max(220, Math.min(540, Math.round((bbox.maxX - bbox.minX) + 40)));
+                const textW = computeAutoExpandedWidth(baseW, ocrSelectedFontSize);
                 addTextCard({
                     wx: bbox.minX,
                     wy: bbox.maxY + 14 / state.cam.zoom,

@@ -40,6 +40,7 @@ const appState = {
     gridStyle: 'dots',
     customPalette: [...DEFAULT_PALETTE],
     palette: { ...THEMES.aether },
+    ocrPrefs: { geminiApiKey: '', useAiVision: false },
     searchHighlightNodeIds: new Set()
 };
 
@@ -126,6 +127,14 @@ async function persistLobeSubtitles() {
     const map = {};
     LOBE_ORDER.forEach((k) => { map[k] = LOBE_CONFIG[k].subtitle; });
     await ThalamDB.setMeta('lobe_subtitles', map);
+}
+
+async function persistOcrPrefs() {
+    if (!ThalamDB.db) return;
+    await ThalamDB.setMeta('ocr_prefs', {
+        geminiApiKey: String(appState.ocrPrefs.geminiApiKey || '').trim(),
+        useAiVision: Boolean(appState.ocrPrefs.useAiVision)
+    });
 }
 
 // ----------------------------------------------------------------------------
@@ -1913,6 +1922,24 @@ function openSettingsModal() {
     document.getElementById('set-input-mode').value = appState.inputMode;
     document.getElementById('set-dock-side').value = appState.dockSide;
 
+    const apiKeyInp = document.getElementById('set-gemini-api-key');
+    const aiToggle = document.getElementById('set-use-ai-vision');
+    const toggleVisBtn = document.getElementById('btn-toggle-gemini-key');
+    const ocrStatus = document.getElementById('settings-ocr-status');
+    const hasKey = Boolean(appState.ocrPrefs.geminiApiKey && appState.ocrPrefs.geminiApiKey.trim());
+    if (apiKeyInp) {
+        apiKeyInp.type = 'password';
+        apiKeyInp.value = appState.ocrPrefs.geminiApiKey || '';
+    }
+    if (toggleVisBtn) toggleVisBtn.textContent = 'Mostra';
+    if (aiToggle) {
+        aiToggle.checked = Boolean(appState.ocrPrefs.useAiVision);
+        aiToggle.dataset.userTouched = '';
+    }
+    if (ocrStatus) {
+        ocrStatus.textContent = hasKey && appState.ocrPrefs.useAiVision ? 'AI Vision + Locale' : 'OCR Locale';
+    }
+
     document.getElementById('settings-modal').classList.remove('hidden');
 }
 
@@ -1936,8 +1963,19 @@ async function saveSettingsFromModal() {
     setInputMode(document.getElementById('set-input-mode').value || 'pen-touch', false);
     setDockSide(document.getElementById('set-dock-side').value || 'right', false);
 
+    const apiKeyInp = document.getElementById('set-gemini-api-key');
+    const aiToggle = document.getElementById('set-use-ai-vision');
+    const prevKey = String(appState.ocrPrefs.geminiApiKey || '').trim();
+    const nextKey = apiKeyInp ? apiKeyInp.value.trim() : prevKey;
+    let nextUseAi = aiToggle ? Boolean(aiToggle.checked) : Boolean(appState.ocrPrefs.useAiVision);
+    if (!nextKey) nextUseAi = false;
+    else if (!prevKey && nextKey && aiToggle && !aiToggle.dataset.userTouched) nextUseAi = true;
+
+    appState.ocrPrefs = { geminiApiKey: nextKey, useAiVision: nextUseAi };
+
     await persistLobeSubtitles();
     await persistBoardPrefs();
+    await persistOcrPrefs();
 
     syncLobeSelectOptions();
     updateIsolatedLobeUI();
@@ -2178,6 +2216,29 @@ function bindUIEvents() {
     });
     document.getElementById('btn-settings-export').addEventListener('click', exportVaultBackup);
     document.getElementById('settings-import-input').addEventListener('change', importVaultBackup);
+    const geminiKeyInp = document.getElementById('set-gemini-api-key');
+    const aiVisionToggle = document.getElementById('set-use-ai-vision');
+    const toggleKeyBtn = document.getElementById('btn-toggle-gemini-key');
+    if (toggleKeyBtn && geminiKeyInp) {
+        toggleKeyBtn.addEventListener('click', () => {
+            const isHidden = geminiKeyInp.type === 'password';
+            geminiKeyInp.type = isHidden ? 'text' : 'password';
+            toggleKeyBtn.textContent = isHidden ? 'Nascondi' : 'Mostra';
+        });
+    }
+    if (aiVisionToggle) {
+        aiVisionToggle.addEventListener('change', () => {
+            aiVisionToggle.dataset.userTouched = '1';
+        });
+    }
+    if (geminiKeyInp && aiVisionToggle) {
+        geminiKeyInp.addEventListener('input', () => {
+            const val = geminiKeyInp.value.trim();
+            if (val && !aiVisionToggle.checked && !aiVisionToggle.dataset.userTouched) {
+                aiVisionToggle.checked = true;
+            }
+        });
+    }
 
     // Chiusura click esterno popover
     document.addEventListener('click', (e) => {
@@ -2410,6 +2471,15 @@ async function bootstrap() {
     if (Array.isArray(savedPalette) && savedPalette.length > 0) {
         appState.customPalette = savedPalette.slice(0, 10);
         boardCtrl.setCustomPalette(appState.customPalette);
+    }
+
+    const savedOcrPrefs = await ThalamDB.getMeta('ocr_prefs');
+    if (savedOcrPrefs && typeof savedOcrPrefs === 'object') {
+        const key = String(savedOcrPrefs.geminiApiKey || '').trim();
+        appState.ocrPrefs = {
+            geminiApiKey: key,
+            useAiVision: Boolean(key && savedOcrPrefs.useAiVision)
+        };
     }
 
     if (window.ResizeObserver) {

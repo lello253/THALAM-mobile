@@ -1,4 +1,4 @@
-const CACHE_NAME = 'thalam-vault-v17';
+const CACHE_NAME = 'thalam-vault-v18';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',

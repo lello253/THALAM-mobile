@@ -93,6 +93,7 @@ export function createBrain3DEngine({
     let baseScale = 1.0;
     let paused = false;
     let rafId = null;
+    let isolatedLobe = null;
 
     let neurons3D = [];
     let axonalTracts = [];
@@ -655,13 +656,19 @@ export function createBrain3DEngine({
 
     function updateHoveredNeuronAt(mx, my) {
         const state = getState();
+        const activeIsolated = isolatedLobe !== null ? isolatedLobe : (state.isolatedLobe || null);
         let closest = null;
         let minDistSq = 260;
         for (let i = 0; i < neurons3D.length; i++) {
             const n = neurons3D[i];
             if (n.spineStage > state.spineExtension || n._sx === undefined) continue;
             const d2 = (mx - n._sx) ** 2 + (my - n._sy) ** 2;
-            const weightedD2 = n.memory ? d2 * 0.36 : d2;
+            let weight = 1.0;
+            if (n.memory) {
+                const memLobe = LOBE_ORDER.includes(n.memory.lobe) ? n.memory.lobe : 'CORTEX_FRONTAL';
+                weight = (activeIsolated && memLobe !== activeIsolated) ? 1.15 : 0.36;
+            }
+            const weightedD2 = d2 * weight;
             if (weightedD2 < minDistSq) {
                 minDistSq = weightedD2;
                 closest = n;
@@ -925,20 +932,31 @@ export function createBrain3DEngine({
         }
         ctx.globalAlpha = 1.0;
 
-        // 9. Neuroni attivi / evidenziati / hover
+        // 9. Neuroni attivi / evidenziati / hover (con supporto isolamento ambiente)
+        const activeIsolated = isolatedLobe !== null ? isolatedLobe : (state.isolatedLobe || null);
         for (let i = 0; i < specialNodes.length; i++) {
             const n = specialNodes[i];
             const isHovered = cam.hoveredNeuron === n;
             const isMemoryNode = Boolean(n.memory);
             const isSelected = isMemoryNode && n.memory.id === state.activeNeuronId;
             const isSearchMatch = state.searchHighlightNodeIds.has(n.id);
-            const lobeCfg = getLobeStyle(isMemoryNode ? n.memory.lobe : n.region);
+            const effectiveMemLobe = isMemoryNode
+                ? (LOBE_ORDER.includes(n.memory.lobe) ? n.memory.lobe : 'CORTEX_FRONTAL')
+                : n.region;
+            const isDimmedByIsolation = Boolean(
+                activeIsolated && isMemoryNode && effectiveMemLobe !== activeIsolated && !isHovered && !isSearchMatch
+            );
+            const lobeCfg = getLobeStyle(effectiveMemLobe);
 
-            const activePulse = isSelected ? (3.2 + Math.sin(t * 6) * 0.4) : (isHovered || isSearchMatch ? 3.0 : 2.1);
+            const activePulse = isDimmedByIsolation
+                ? 1.7
+                : (isSelected ? (3.2 + Math.sin(t * 6) * 0.4) : (isHovered || isSearchMatch ? 3.0 : 2.1));
             const radius = n.size * n._scale * activePulse;
             const rgbStr = lobeCfg ? lobeCfg.rgbStr : `${r1},${g1},${b1}`;
 
-            ctx.fillStyle = `rgba(${rgbStr},${isSelected ? 0.45 : 0.32})`;
+            ctx.globalAlpha = isDimmedByIsolation ? 0.18 : 1.0;
+
+            ctx.fillStyle = `rgba(${rgbStr},${isSelected && !isDimmedByIsolation ? 0.45 : 0.32})`;
             ctx.beginPath();
             ctx.arc(n._sx, n._sy, radius * 2.8, 0, Math.PI * 2);
             ctx.fill();
@@ -948,6 +966,7 @@ export function createBrain3DEngine({
             ctx.arc(n._sx, n._sy, radius, 0, Math.PI * 2);
             ctx.fill();
         }
+        ctx.globalAlpha = 1.0;
     }
 
     function loop(timestamp) {
@@ -974,6 +993,10 @@ export function createBrain3DEngine({
     function setPaused(nextPaused) {
         paused = Boolean(nextPaused);
         if (paused) hideTooltip();
+    }
+
+    function setIsolatedLobe(lobeKey) {
+        isolatedLobe = LOBE_ORDER.includes(lobeKey) ? lobeKey : null;
     }
 
     // Eventi Pointer & Wheel sul contenitore 3D
@@ -1081,6 +1104,7 @@ export function createBrain3DEngine({
         focusNeuronByMemId,
         triggerPulse,
         setPaused,
+        setIsolatedLobe,
         hideTooltip,
         pickSmartNeuronForMemory,
         pickFreeSpinalNode

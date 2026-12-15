@@ -34,6 +34,8 @@ const appState = {
     linkedNeuronIds: [],
     searchQuery: '',
     searchLobeFilter: 'ALL',
+    searchSort: 'recent', // 'recent' | 'alpha'
+    isolatedLobe: null, // null | chiave in LOBE_ORDER
     snapDelayMs: 450,
     gridStyle: 'dots',
     customPalette: [...DEFAULT_PALETTE],
@@ -70,8 +72,54 @@ async function persistBoardPrefs() {
         gridStyle: appState.gridStyle,
         paperTheme: appState.paperTheme,
         inputMode: appState.inputMode,
-        dockSide: appState.dockSide
+        dockSide: appState.dockSide,
+        isolatedLobe: appState.isolatedLobe
     });
+}
+
+const SHORT_LOBE_NAMES = {
+    CORTEX_FRONTAL: 'Frontale',
+    CORTEX_PARIETAL: 'Parietale',
+    CORTEX_TEMPORAL: 'Temporale',
+    CORTEX_OCCIPITAL: 'Occipitale',
+    CEREBELLUM_FOLIA: 'Cervelletto',
+    SPINAL_LONGTERM: 'Midollo'
+};
+
+function getEffectiveLobe(mem) {
+    return mem && LOBE_ORDER.includes(mem.lobe) ? mem.lobe : 'CORTEX_FRONTAL';
+}
+
+function getLobeDisplayLabel(lobeKey) {
+    const cfg = LOBE_CONFIG[lobeKey];
+    const def = DEFAULT_LOBE_CONFIG[lobeKey];
+    if (!cfg) return lobeKey || 'Frontale';
+    const customSub = (cfg.subtitle || '').trim();
+    const defaultSub = (def && def.subtitle ? def.subtitle : '').trim();
+    if (customSub && customSub !== defaultSub) return customSub;
+    return SHORT_LOBE_NAMES[lobeKey] || cfg.name;
+}
+
+function getNeuronSortDate(mem) {
+    return (mem && (mem.updatedAt || mem.timestamp)) || '';
+}
+
+function formatRelativeTime(isoStr) {
+    if (!isoStr) return '';
+    const ts = Date.parse(isoStr);
+    if (!Number.isFinite(ts)) return '';
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 60) return 'ora';
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin}m fa`;
+    const diffHours = Math.floor(diffMin / 60);
+    if (diffHours < 24) return `${diffHours}h fa`;
+    const diffDays = Math.floor(diffHours / 24);
+    if (diffDays < 7) return `${diffDays}g fa`;
+    const d = new Date(ts);
+    const dd = String(d.getDate()).padStart(2, '0');
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    return `${dd}/${mm}`;
 }
 
 async function persistLobeSubtitles() {
@@ -137,6 +185,72 @@ const ICON_PEN_ONLY_SVG = `<svg class="thalam-icon" viewBox="0 0 24 24" fill="no
 const ICON_PEN_TOUCH_SVG = `<svg class="thalam-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-4 0"/><path d="M14 10V4a2 2 0 0 0-4 0v2"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>`;
 const ICON_BOLT_XS = `<svg style="width:12px;height:12px;flex-shrink:0;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>`;
 const ICON_PEN_XS = `<svg style="width:11px;height:11px;flex-shrink:0;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19 19 12 22 15 15 22 12 19z"/><path d="M18 13 16.5 5.5 2 2 5.5 16.5 13 18l5-5z"/></svg>`;
+const ICON_ISOLATE_SM = `<svg style="width:14px;height:14px;flex-shrink:0;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="m21 3-7 7"/><path d="m3 21 7-7"/></svg>`;
+const ICON_ARROW_LEFT_SM = `<svg style="width:14px;height:14px;flex-shrink:0;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>`;
+const ICON_IMAGE_XS = `<svg style="width:11px;height:11px;flex-shrink:0;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>`;
+
+function updateIsolatedLobeUI() {
+    const iso = appState.isolatedLobe;
+    const brainBadge = document.getElementById('brain-isolated-badge');
+    const brainDot = document.getElementById('brain-isolated-dot');
+    const brainLbl = document.getElementById('brain-isolated-label');
+    const boardBadge = document.getElementById('board-isolated-badge');
+    const boardDot = document.getElementById('board-isolated-dot');
+    const boardLbl = document.getElementById('board-isolated-label');
+    const newBoardBtn = document.getElementById('btn-new-board');
+
+    if (!iso || !LOBE_CONFIG[iso]) {
+        if (brainBadge) brainBadge.classList.add('hidden');
+        if (boardBadge) boardBadge.classList.add('hidden');
+        if (newBoardBtn) newBoardBtn.title = 'Crea nuova lavagna';
+    } else {
+        const cfg = LOBE_CONFIG[iso];
+        const label = getLobeDisplayLabel(iso);
+        if (brainBadge) {
+            brainBadge.style.setProperty('--iso-color', cfg.hex);
+            if (brainDot) brainDot.style.background = cfg.hex;
+            if (brainLbl) brainLbl.textContent = label;
+            brainBadge.classList.remove('hidden');
+        }
+        if (boardBadge) {
+            boardBadge.style.setProperty('--iso-color', cfg.hex);
+            if (boardDot) boardDot.style.background = cfg.hex;
+            if (boardLbl) boardLbl.textContent = label;
+            boardBadge.title = `Ambiente isolato: ${label}`;
+            boardBadge.classList.remove('hidden');
+        }
+        if (newBoardBtn) newBoardBtn.title = `Crea nuova lavagna in ${label}`;
+    }
+    requestAnimationFrame(updateCortexLayoutSpacing);
+}
+
+function setIsolatedLobe(lobeKey, { persist = true, silent = false } = {}) {
+    const next = LOBE_ORDER.includes(lobeKey) ? lobeKey : null;
+    const changed = appState.isolatedLobe !== next;
+    appState.isolatedLobe = next;
+
+    if (brainEngine) brainEngine.setIsolatedLobe(next);
+    updateIsolatedLobeUI();
+    renderArchiveList();
+
+    if (appState.cortexOpen) {
+        renderCortexLanes();
+    }
+
+    const searchPop = document.getElementById('search-results-popover');
+    if (searchPop && !searchPop.classList.contains('hidden')) {
+        renderSearchLobeFilters();
+        renderSearchIsolateBar();
+        renderSearchResults();
+    }
+
+    if (persist) persistBoardPrefs();
+
+    if (!silent && changed) {
+        if (next) showToast(`Ambiente isolato: ${getLobeDisplayLabel(next)}`);
+        else showToast('Tutti gli ambienti visibili');
+    }
+}
 
 function updateEdgeTabUI() {
     const tab = document.getElementById('board-edge-tab');
@@ -270,9 +384,12 @@ function syncConnectomeAndViews() {
     if (brainEngine) brainEngine.bindData(backendNeurons, backendSynapses);
     renderArchiveList();
     updateEdgeTabUI();
+    updateIsolatedLobeUI();
     if (appState.cortexOpen) renderCortexLanes();
     const searchPop = document.getElementById('search-results-popover');
     if (searchPop && !searchPop.classList.contains('hidden')) {
+        renderSearchLobeFilters();
+        renderSearchIsolateBar();
         renderSearchResults();
     }
 }
@@ -307,7 +424,8 @@ async function exportVaultBackup() {
             gridStyle: appState.gridStyle,
             paperTheme: appState.paperTheme,
             inputMode: appState.inputMode,
-            dockSide: appState.dockSide
+            dockSide: appState.dockSide,
+            isolatedLobe: appState.isolatedLobe
         },
         customPalette: appState.customPalette,
         neurons: backendNeurons
@@ -365,6 +483,9 @@ async function importVaultBackup(e) {
                 appState.snapDelayMs = parsed.boardPrefs.snapDelayMs;
                 if (boardCtrl) boardCtrl.setSnapDelay(appState.snapDelayMs);
             }
+            if ('isolatedLobe' in parsed.boardPrefs) {
+                setIsolatedLobe(parsed.boardPrefs.isolatedLobe, { persist: false, silent: true });
+            }
             await persistBoardPrefs();
         }
         backendNeurons = await ThalamDB.getAllNeurons();
@@ -389,9 +510,19 @@ function updateCortexLayoutSpacing() {
     const cortexView = document.getElementById('cortex-matrix-view');
     const headerEl = document.getElementById('main-stage-header');
     const footerEl = document.getElementById('main-stage-footer');
-    if (!cortexView || !headerEl || !footerEl) return;
+    const brainBadge = document.getElementById('brain-isolated-badge');
+    if (!headerEl) return;
 
-    const topPad = Math.max(72, Math.ceil(headerEl.offsetHeight + 10));
+    const headerBottom = Math.ceil(headerEl.offsetHeight);
+    if (brainBadge) {
+        brainBadge.style.top = `${headerBottom + 8}px`;
+    }
+
+    if (!cortexView || !footerEl) return;
+    const badgeExtra = (brainBadge && !brainBadge.classList.contains('hidden'))
+        ? (brainBadge.offsetHeight + 10)
+        : 0;
+    const topPad = Math.max(72, Math.ceil(headerBottom + 10 + badgeExtra));
     const bottomPad = Math.max(68, Math.ceil(footerEl.offsetHeight + 12));
     cortexView.style.paddingTop = `${topPad}px`;
     cortexView.style.paddingBottom = `${bottomPad}px`;
@@ -483,16 +614,235 @@ function syncLobeSelectOptions() {
     });
 }
 
+function startInlineLobeSubtitleEdit(subEl, lobeKey, onDone) {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.maxLength = 60;
+    input.value = LOBE_CONFIG[lobeKey].subtitle;
+    input.className = 'w-full bg-glass-8 border-30 rounded px-2 py-1 text-11 text-white focus-none select-text';
+    subEl.replaceWith(input);
+    input.focus();
+    input.select();
+
+    let finished = false;
+    const finishEdit = async (save) => {
+        if (finished) return;
+        finished = true;
+        const rawVal = save ? input.value.trim() : LOBE_CONFIG[lobeKey].subtitle;
+        LOBE_CONFIG[lobeKey].subtitle = rawVal || DEFAULT_LOBE_CONFIG[lobeKey].subtitle;
+        syncLobeSelectOptions();
+        if (save) await persistLobeSubtitles();
+        updateIsolatedLobeUI();
+        renderArchiveList();
+        const searchPop = document.getElementById('search-results-popover');
+        if (searchPop && !searchPop.classList.contains('hidden')) {
+            renderSearchLobeFilters();
+            renderSearchIsolateBar();
+            renderSearchResults();
+        }
+        if (onDone) onDone();
+    };
+
+    input.addEventListener('keydown', (ev) => {
+        ev.stopPropagation();
+        if (ev.key === 'Enter') { ev.preventDefault(); finishEdit(true); }
+        else if (ev.key === 'Escape') { ev.preventDefault(); finishEdit(false); }
+    });
+    input.addEventListener('blur', () => finishEdit(true));
+}
+
+function renderCortexIsolatedSpace(lobeKey) {
+    const isoContainer = document.getElementById('cortex-isolated-view');
+    if (!isoContainer || !LOBE_CONFIG[lobeKey]) return;
+
+    const cfg = LOBE_CONFIG[lobeKey];
+    const items = backendNeurons
+        .filter((m) => getEffectiveLobe(m) === lobeKey)
+        .sort((a, b) => getNeuronSortDate(b).localeCompare(getNeuronSortDate(a)));
+
+    const lobeCounts = {};
+    LOBE_ORDER.forEach((k) => { lobeCounts[k] = 0; });
+    backendNeurons.forEach((m) => {
+        const k = getEffectiveLobe(m);
+        lobeCounts[k] = (lobeCounts[k] || 0) + 1;
+    });
+
+    const otherLobesHtml = LOBE_ORDER.filter((k) => k !== lobeKey).map((k) => {
+        const oCfg = LOBE_CONFIG[k];
+        return `
+            <button type="button" data-iso-jump="${k}" class="search-lobe-chip" style="--chip-color:${oCfg.hex};">
+                <span class="search-lobe-chip-dot" style="background:${oCfg.hex};box-shadow:0 0 8px ${oCfg.hex};"></span>
+                <span class="search-lobe-chip-label">${escapeHTML(getLobeDisplayLabel(k))}</span>
+                <span class="search-lobe-chip-count">${lobeCounts[k] || 0}</span>
+            </button>
+        `;
+    }).join('');
+
+    const countLabel = items.length === 1 ? '1 lavagna' : `${items.length} lavagne`;
+    const displayLabel = getLobeDisplayLabel(lobeKey);
+
+    isoContainer.innerHTML = '';
+
+    const headerEl = document.createElement('div');
+    headerEl.className = 'cortex-iso-header';
+    headerEl.style.setProperty('--iso-color', cfg.hex);
+    headerEl.innerHTML = `
+        <div class="cortex-iso-top-row">
+            <div class="flex flex-wrap items-center gap-2-5 min-w-0">
+                <button type="button" id="btn-cortex-iso-all" class="pill-icon-btn font-mono-code text-11 flex-shrink-0">
+                    ${ICON_ARROW_LEFT_SM}
+                    <span>Tutti i lobi</span>
+                </button>
+                <div class="flex items-center gap-2 min-w-0">
+                    <span class="w-2-5 h-2-5 rounded-full flex-shrink-0" style="background:${cfg.hex};box-shadow:0 0 12px ${cfg.hex};"></span>
+                    <div class="min-w-0">
+                        <div class="flex items-center gap-2">
+                            <h3 class="text-sm font-semibold text-white truncate">${escapeHTML(cfg.name)}</h3>
+                            <span class="text-10 font-mono-code px-2 py-0-5 rounded bg-glass-10 text-slate-200 flex-shrink-0">${countLabel}</span>
+                        </div>
+                        <span class="iso-lobe-subtitle text-11 text-slate-400 hover-white cursor-pointer transition select-none block truncate" title="Tocca per rinominare questo ambiente">${escapeHTML(cfg.subtitle)} ✎</span>
+                    </div>
+                </div>
+            </div>
+            <div class="flex items-center gap-2 flex-shrink-0">
+                <button type="button" id="btn-cortex-iso-new" class="liquid-btn px-3-5 py-2 rounded-xl text-xs font-mono-code font-semibold cursor-pointer">+ Nuova qui</button>
+                <button type="button" id="btn-cortex-iso-3d" class="text-xs font-mono-code px-3 py-2 rounded-xl bg-glass-7 hover-bg text-slate-200 cursor-pointer">TORNA AL 3D ✕</button>
+            </div>
+        </div>
+        <div class="cortex-iso-jumpbar">
+            <span class="text-10 font-mono-code uppercase tracking-wider text-slate-500 mr-1">Altri ambienti:</span>
+            ${otherLobesHtml}
+        </div>
+    `;
+
+    headerEl.querySelector('#btn-cortex-iso-all').addEventListener('click', () => setIsolatedLobe(null));
+    headerEl.querySelector('#btn-cortex-iso-new').addEventListener('click', () => createNewBoardNote(lobeKey));
+    headerEl.querySelector('#btn-cortex-iso-3d').addEventListener('click', () => toggleCortexView(false));
+    const subEl = headerEl.querySelector('.iso-lobe-subtitle');
+    if (subEl) {
+        subEl.addEventListener('click', (e) => {
+            e.stopPropagation();
+            startInlineLobeSubtitleEdit(subEl, lobeKey, () => renderCortexLanes());
+        });
+    }
+    headerEl.querySelectorAll('[data-iso-jump]').forEach((btn) => {
+        btn.addEventListener('click', () => setIsolatedLobe(btn.dataset.isoJump));
+    });
+
+    isoContainer.appendChild(headerEl);
+
+    if (items.length === 0) {
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'cortex-iso-empty';
+        emptyEl.innerHTML = `
+            <span class="w-3-5 h-3-5 rounded-full" style="background:${cfg.hex};box-shadow:0 0 16px ${cfg.hex};"></span>
+            <p class="text-sm font-semibold text-white">Nessuna lavagna in ${escapeHTML(displayLabel)}</p>
+            <p class="text-xs text-slate-400 max-w-xs">Crea la prima lavagna dedicata a questo ambiente oppure torna a tutti i lobi.</p>
+            <button type="button" id="btn-cortex-iso-create-first" class="liquid-btn px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer mt-1">
+                + Crea prima lavagna in ${escapeHTML(displayLabel)}
+            </button>
+        `;
+        emptyEl.querySelector('#btn-cortex-iso-create-first').addEventListener('click', () => createNewBoardNote(lobeKey));
+        isoContainer.appendChild(emptyEl);
+        return;
+    }
+
+    const gridEl = document.createElement('div');
+    gridEl.className = 'cortex-iso-grid';
+    gridEl.style.setProperty('--iso-color', cfg.hex);
+
+    items.forEach((mem) => {
+        const strokeCount = (mem.strokes || []).length;
+        const imgCount = (mem.images || []).length;
+        const synCount = (mem.linked_neurons || []).length;
+        const isSelected = mem.id === appState.activeNeuronId;
+        const cleanTitle = String(mem.title || 'Appunto').replace(/_/g, ' ');
+        const textCards = (mem.cards || []).filter((c) => c.text && c.text.trim());
+        const excerpt = textCards.length > 0
+            ? textCards.map((c) => c.text.trim()).join(' · ').slice(0, 140)
+            : 'Lavagna grafica a mano libera';
+        const relTime = formatRelativeTime(getNeuronSortDate(mem));
+
+        const card = document.createElement('div');
+        card.className = `cortex-iso-card ${isSelected ? 'ring-1-white' : ''}`;
+        card.innerHTML = `
+            <div class="flex items-start justify-between gap-2">
+                <h4 class="text-sm font-semibold text-white leading-snug truncate">${escapeHTML(cleanTitle)}</h4>
+                <button type="button" class="delete-card-btn opacity-70 transition px-2 py-1 rounded-lg bg-glass-5 hover-del text-slate-400 text-10 font-mono-code cursor-pointer flex-shrink-0" title="Elimina lavagna">✕</button>
+            </div>
+            <p class="cortex-iso-excerpt ${textCards.length === 0 ? 'text-slate-500' : ''}">${escapeHTML(excerpt)}</p>
+            <div class="flex items-center justify-between gap-2 pt-2 border-t-10 text-10 font-mono-code text-slate-400">
+                <div class="flex items-center gap-2-5 flex-wrap">
+                    <span class="flex items-center gap-1" title="Tratti">${ICON_PEN_XS}${strokeCount}</span>
+                    ${imgCount > 0 ? `<span class="flex items-center gap-1" title="Immagini">${ICON_IMAGE_XS}${imgCount}</span>` : ''}
+                    ${synCount > 0 ? `<span class="flex items-center gap-1 accent-text" title="Sinapsi">${ICON_BOLT_XS}${synCount}</span>` : ''}
+                </div>
+                <span class="text-slate-500 flex-shrink-0">${escapeHTML(relTime)}</span>
+            </div>
+        `;
+
+        const delBtn = card.querySelector('.delete-card-btn');
+        if (delBtn) {
+            delBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                if (delBtn.dataset.confirm === '1') {
+                    deleteNeuronById(mem.id);
+                } else {
+                    delBtn.dataset.confirm = '1';
+                    delBtn.textContent = 'Elimina?';
+                    delBtn.classList.add('bg-rose-tint-30', 'text-rose-200', 'border-rose-40');
+                    setTimeout(() => {
+                        if (delBtn.isConnected) {
+                            delBtn.dataset.confirm = '';
+                            delBtn.textContent = '✕';
+                            delBtn.classList.remove('bg-rose-tint-30', 'text-rose-200', 'border-rose-40');
+                        }
+                    }, 2500);
+                }
+            });
+        }
+
+        card.addEventListener('click', () => {
+            openExistingNeuron(mem, mem._mappedNodeCode || mem.node_code || 'CORTEX', true);
+        });
+
+        gridEl.appendChild(card);
+    });
+
+    isoContainer.appendChild(gridEl);
+}
+
 function renderCortexLanes() {
+    const stdHeader = document.getElementById('cortex-standard-header');
     const container = document.getElementById('cortex-lanes-container');
+    const isoContainer = document.getElementById('cortex-isolated-view');
     if (!container) return;
+
+    if (appState.isolatedLobe && LOBE_CONFIG[appState.isolatedLobe]) {
+        if (stdHeader) stdHeader.classList.add('hidden');
+        container.classList.add('hidden');
+        if (isoContainer) {
+            isoContainer.classList.remove('hidden');
+            renderCortexIsolatedSpace(appState.isolatedLobe);
+        }
+        updateCortexLayoutSpacing();
+        return;
+    }
+
+    if (stdHeader) stdHeader.classList.remove('hidden');
+    container.classList.remove('hidden');
+    if (isoContainer) {
+        isoContainer.classList.add('hidden');
+        isoContainer.innerHTML = '';
+    }
+
     container.innerHTML = '';
 
     LOBE_ORDER.forEach((lobeKey) => {
         const cfg = LOBE_CONFIG[lobeKey];
         const items = backendNeurons
-            .filter((m) => (LOBE_ORDER.includes(m.lobe) ? m.lobe : 'CORTEX_FRONTAL') === lobeKey)
-            .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+            .filter((m) => getEffectiveLobe(m) === lobeKey)
+            .sort((a, b) => getNeuronSortDate(b).localeCompare(getNeuronSortDate(a)));
 
         const lane = document.createElement('div');
         lane.dataset.lobeKey = lobeKey;
@@ -505,43 +855,28 @@ function renderCortexLanes() {
         header.innerHTML = `
             <div class="flex items-center gap-2">
                 <span class="w-2-5 h-2-5 rounded-full flex-shrink-0" style="background:${cfg.hex}; box-shadow: 0 0 10px ${cfg.hex};"></span>
-                <span class="text-xs font-semibold text-white tracking-wide">${cfg.name}</span>
-                <span class="ml-auto text-10 font-mono-code px-1-5 py-0-5 rounded bg-glass-10 text-slate-200">${items.length}</span>
+                <span class="text-xs font-semibold text-white tracking-wide truncate">${cfg.name}</span>
+                <span class="ml-auto text-10 font-mono-code px-1-5 py-0-5 rounded bg-glass-10 text-slate-200 flex-shrink-0">${items.length}</span>
+                <button type="button" class="cortex-lane-isolate-btn" title="Isola ambiente ${escapeHTML(getLobeDisplayLabel(lobeKey))}" aria-label="Isola ambiente ${escapeHTML(getLobeDisplayLabel(lobeKey))}">${ICON_ISOLATE_SM}</button>
             </div>
             <span class="lobe-subtitle-text text-10 text-slate-400 hover-white leading-tight cursor-pointer transition select-none" title="Clicca per rinominare questa categoria">${escapeHTML(cfg.subtitle)} ✎</span>
         `;
+
+        const isoBtn = header.querySelector('.cortex-lane-isolate-btn');
+        if (isoBtn) {
+            isoBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+            isoBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                setIsolatedLobe(lobeKey);
+            });
+        }
 
         const subEl = header.querySelector('.lobe-subtitle-text');
         if (subEl) {
             subEl.addEventListener('pointerdown', (e) => e.stopPropagation());
             subEl.addEventListener('click', (e) => {
                 e.stopPropagation();
-                const input = document.createElement('input');
-                input.type = 'text';
-                input.maxLength = 60;
-                input.value = LOBE_CONFIG[lobeKey].subtitle;
-                input.className = 'w-full bg-glass-8 border-30 rounded px-1-5 py-0-5 text-10 text-white focus-none select-text';
-                subEl.replaceWith(input);
-                input.focus();
-                input.select();
-
-                let finished = false;
-                const finishEdit = async (save) => {
-                    if (finished) return;
-                    finished = true;
-                    const rawVal = save ? input.value.trim() : LOBE_CONFIG[lobeKey].subtitle;
-                    LOBE_CONFIG[lobeKey].subtitle = rawVal || DEFAULT_LOBE_CONFIG[lobeKey].subtitle;
-                    syncLobeSelectOptions();
-                    if (save) await persistLobeSubtitles();
-                    renderCortexLanes();
-                };
-
-                input.addEventListener('keydown', (ev) => {
-                    ev.stopPropagation();
-                    if (ev.key === 'Enter') { ev.preventDefault(); finishEdit(true); }
-                    else if (ev.key === 'Escape') { ev.preventDefault(); finishEdit(false); }
-                });
-                input.addEventListener('blur', () => finishEdit(true));
+                startInlineLobeSubtitleEdit(subEl, lobeKey, () => renderCortexLanes());
             });
         }
 
@@ -755,9 +1090,12 @@ async function deleteNeuronById(neuronId) {
     if (appState.activeNeuronId === neuronId) {
         appState.activeNeuronId = null;
         if (backendNeurons.length > 0) {
-            openExistingNeuron(backendNeurons[0], backendNeurons[0]._mappedNodeCode || 'NODE', false);
+            const preferred = appState.isolatedLobe
+                ? backendNeurons.find((m) => getEffectiveLobe(m) === appState.isolatedLobe) || backendNeurons[0]
+                : backendNeurons[0];
+            openExistingNeuron(preferred, preferred._mappedNodeCode || 'NODE', false);
         } else {
-            await createNewBoardNote('CORTEX_FRONTAL', null, null, false);
+            await createNewBoardNote(appState.isolatedLobe || 'CORTEX_FRONTAL', null, null, false);
         }
     }
 
@@ -767,6 +1105,13 @@ async function deleteNeuronById(neuronId) {
 
 function openExistingNeuron(mem, nodeCode, openBoardView = true) {
     if (!mem) return;
+    if (openBoardView && appState.isolatedLobe) {
+        const targetLobe = getEffectiveLobe(mem);
+        if (targetLobe !== appState.isolatedLobe) {
+            setIsolatedLobe(null, { persist: true, silent: true });
+            showToast(`Aperto in ${getLobeDisplayLabel(targetLobe)} · Isolamento disattivato`);
+        }
+    }
     const safeNodeCode = nodeCode || mem._mappedNodeCode || mem.node_code || 'NODE';
     appState.activeNeuronId = mem.id;
     appState.selectedNodeCode = safeNodeCode;
@@ -795,11 +1140,13 @@ function openExistingNeuron(mem, nodeCode, openBoardView = true) {
     }
 }
 
-async function createNewBoardNote(customLobe = 'CORTEX_FRONTAL', customNodeCode = null, customTitle = null, openBoardView = true) {
+async function createNewBoardNote(customLobe = null, customNodeCode = null, customTitle = null, openBoardView = true) {
     toggleArchiveDrawer(false);
     const id = 'mem_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 5);
     const title = customTitle || `Lavagna_${backendNeurons.length + 1}`;
-    const lobe = LOBE_ORDER.includes(customLobe) ? customLobe : 'CORTEX_FRONTAL';
+    const lobe = LOBE_ORDER.includes(customLobe)
+        ? customLobe
+        : (appState.isolatedLobe && LOBE_ORDER.includes(appState.isolatedLobe) ? appState.isolatedLobe : 'CORTEX_FRONTAL');
 
     const newMem = {
         id,
@@ -1026,7 +1373,7 @@ async function toggleLinkedNeuron(targetId) {
 }
 
 // ----------------------------------------------------------------------------
-// RICERCA FULL-TEXT (Ctrl+K)
+// RICERCA AVANZATA TABLET-FIRST (Ctrl+K)
 // ----------------------------------------------------------------------------
 function positionSearchPopover() {
     const box = document.getElementById('vault-search-box');
@@ -1037,28 +1384,136 @@ function positionSearchPopover() {
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     const margin = 12;
-    const popW = Math.min(390, vw - margin * 2);
+    const top = Math.max(12, Math.min(rect.bottom + 8, Math.max(12, vh - 220)));
 
-    pop.style.width = `${popW}px`;
+    if (vw <= 1100) {
+        pop.style.left = '';
+        pop.style.right = '';
+        pop.style.width = '';
+        pop.style.maxHeight = '';
+        pop.style.top = `${top}px`;
+        return;
+    }
+
+    const popW = Math.min(520, vw - margin * 2);
     let left = rect.right - popW;
     if (left < margin) left = margin;
     if (left + popW > vw - margin) left = vw - margin - popW;
+    const maxH = Math.min(540, Math.max(220, vh - top - margin));
 
-    const top = rect.bottom + 8;
-    const maxH = Math.max(180, vh - top - margin);
-
+    pop.style.width = `${popW}px`;
     pop.style.left = `${left}px`;
     pop.style.right = 'auto';
     pop.style.top = `${top}px`;
     pop.style.maxHeight = `${maxH}px`;
 }
 
-function openSearchPalette() {
+function renderSearchLobeFilters() {
+    const container = document.getElementById('search-lobe-filters');
+    if (!container) return;
+
+    const counts = {};
+    LOBE_ORDER.forEach((k) => { counts[k] = 0; });
+    backendNeurons.forEach((m) => {
+        const k = getEffectiveLobe(m);
+        counts[k] = (counts[k] || 0) + 1;
+    });
+
+    const allActive = appState.searchLobeFilter === 'ALL';
+    let html = `
+        <button type="button" data-lobe="ALL" class="search-lobe-chip ${allActive ? 'is-active' : ''}" style="--chip-color:var(--accent-primary);">
+            <span class="search-lobe-chip-label">Tutti</span>
+            <span class="search-lobe-chip-count">· ${backendNeurons.length}</span>
+        </button>
+    `;
+
+    LOBE_ORDER.forEach((lobeKey) => {
+        const cfg = LOBE_CONFIG[lobeKey];
+        const active = appState.searchLobeFilter === lobeKey;
+        const label = getLobeDisplayLabel(lobeKey);
+        const cnt = counts[lobeKey] || 0;
+        html += `
+            <button type="button" data-lobe="${lobeKey}" class="search-lobe-chip ${active ? 'is-active' : ''}" style="--chip-color:${cfg.hex};" title="${escapeHTML(cfg.name)} — ${escapeHTML(cfg.subtitle)}">
+                <span class="search-lobe-chip-dot" style="background:${cfg.hex};box-shadow:0 0 8px ${cfg.hex};"></span>
+                <span class="search-lobe-chip-label">${escapeHTML(label)}</span>
+                <span class="search-lobe-chip-count">· ${cnt}</span>
+            </button>
+        `;
+    });
+
+    container.innerHTML = html;
+    container.querySelectorAll('[data-lobe]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            appState.searchLobeFilter = btn.dataset.lobe || 'ALL';
+            renderSearchLobeFilters();
+            renderSearchIsolateBar();
+            renderSearchResults();
+        });
+    });
+}
+
+function renderSearchIsolateBar() {
+    const bar = document.getElementById('search-isolate-bar');
+    if (!bar) return;
+
+    const lobeKey = appState.searchLobeFilter;
+    if (!lobeKey || lobeKey === 'ALL' || !LOBE_CONFIG[lobeKey]) {
+        bar.classList.add('hidden');
+        bar.innerHTML = '';
+        return;
+    }
+
+    const cfg = LOBE_CONFIG[lobeKey];
+    const label = getLobeDisplayLabel(lobeKey);
+    const isIsolatedHere = appState.isolatedLobe === lobeKey;
+
+    bar.style.setProperty('--iso-color', cfg.hex);
+    bar.classList.remove('hidden');
+
+    if (isIsolatedHere) {
+        bar.innerHTML = `
+            <div class="flex items-center gap-2 min-w-0">
+                <span class="w-2 h-2 rounded-full flex-shrink-0" style="background:${cfg.hex};box-shadow:0 0 8px ${cfg.hex};"></span>
+                <span class="text-11 text-slate-200 truncate">✓ Ambiente <strong>${escapeHTML(label)}</strong> isolato</span>
+            </div>
+            <button type="button" data-search-iso-action="exit" class="search-isolate-action-btn">Esci</button>
+        `;
+    } else {
+        bar.innerHTML = `
+            <div class="flex items-center gap-2 min-w-0">
+                <span class="w-2 h-2 rounded-full flex-shrink-0" style="background:${cfg.hex};box-shadow:0 0 8px ${cfg.hex};"></span>
+                <span class="text-11 text-slate-300 truncate">Filtra tutta l'app su questa zona</span>
+            </div>
+            <button type="button" data-search-iso-action="isolate" class="search-isolate-action-btn">Isola ambiente "${escapeHTML(label)}" →</button>
+        `;
+    }
+
+    const actBtn = bar.querySelector('[data-search-iso-action]');
+    if (actBtn) {
+        actBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (actBtn.dataset.searchIsoAction === 'exit') setIsolatedLobe(null);
+            else setIsolatedLobe(lobeKey);
+        });
+    }
+}
+
+function openSearchPalette({ syncIsolation = false } = {}) {
     const pop = document.getElementById('search-results-popover');
     if (!pop) return;
+    const wasHidden = pop.classList.contains('hidden');
+    if (syncIsolation && wasHidden) {
+        appState.searchLobeFilter = appState.isolatedLobe || 'ALL';
+    }
+    if (appState.searchLobeFilter !== 'ALL' && !LOBE_ORDER.includes(appState.searchLobeFilter)) {
+        appState.searchLobeFilter = 'ALL';
+    }
     pop.classList.remove('hidden');
-    positionSearchPopover();
+    renderSearchLobeFilters();
+    renderSearchIsolateBar();
     renderSearchResults();
+    positionSearchPopover();
 }
 
 function closeSearchPalette() {
@@ -1066,90 +1521,165 @@ function closeSearchPalette() {
     if (pop) pop.classList.add('hidden');
 }
 
-function extractBoardSnippet(mem, queryLower) {
+function highlightQueryMatches(rawText, queryLower) {
+    const escaped = escapeHTML(rawText);
+    if (!queryLower) return escaped;
+    const regex = new RegExp(`(${queryLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi');
+    return escaped.replace(regex, '<mark class="search-hl">$1</mark>');
+}
+
+function extractBoardSnippet(mem, queryLower, matchMeta = {}) {
     const cards = (mem.cards || []).filter((c) => c.text && c.text.trim());
+    const strokeCount = (mem.strokes || []).length;
     const imgCount = (mem.images || []).length;
+    const statsText = `${strokeCount} tratti · ${cards.length} testi · ${imgCount} img`;
+
     if (!queryLower) {
         if (cards.length > 0) {
-            const txt = cards[0].text.trim();
-            return escapeHTML(txt.slice(0, 90) + (txt.length > 90 ? '...' : ''));
+            const firstLine = cards[0].text.trim().split(/\r?\n/).find((l) => l.trim()) || cards[0].text.trim();
+            return escapeHTML(firstLine.slice(0, 96) + (firstLine.length > 96 ? '…' : ''));
         }
-        return `${(mem.strokes || []).length} tratti${imgCount ? ` • ${imgCount} immagini` : ''}`;
+        return escapeHTML(statsText);
     }
+
     for (const c of cards) {
-        const idx = c.text.toLowerCase().indexOf(queryLower);
-        if (idx !== -1) {
-            const start = Math.max(0, idx - 28);
-            const end = Math.min(c.text.length, idx + queryLower.length + 52);
-            const raw = (start > 0 ? '...' : '') + c.text.slice(start, end) + (end < c.text.length ? '...' : '');
-            const escaped = escapeHTML(raw);
-            const regex = new RegExp(`(${queryLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi');
-            return escaped.replace(regex, '<mark class="search-hl">$1</mark>');
+        const lines = String(c.text || '').split(/\r?\n/);
+        for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line) continue;
+            const idx = line.toLowerCase().indexOf(queryLower);
+            if (idx !== -1) {
+                let slice = line;
+                if (line.length > 108) {
+                    const start = Math.max(0, idx - 30);
+                    const end = Math.min(line.length, idx + queryLower.length + 64);
+                    slice = (start > 0 ? '…' : '') + line.slice(start, end) + (end < line.length ? '…' : '');
+                }
+                return highlightQueryMatches(slice, queryLower);
+            }
         }
     }
-    return `${(mem.strokes || []).length} tratti • ${cards.length} schede testo`;
+
+    if (matchMeta.matchedSynapseTitle) {
+        return `<span class="text-slate-400">Sinapsi:</span> ${highlightQueryMatches(matchMeta.matchedSynapseTitle, queryLower)}`;
+    }
+    if (matchMeta.matchedLobeText) {
+        return `<span class="text-slate-400">Ambiente:</span> ${highlightQueryMatches(matchMeta.matchedLobeText, queryLower)} · ${escapeHTML(statsText)}`;
+    }
+    return escapeHTML(statsText);
 }
 
 function renderSearchResults() {
     const listEl = document.getElementById('search-results-list');
+    const countEl = document.getElementById('search-results-count');
+    const sortRecentBtn = document.getElementById('btn-search-sort-recent');
+    const sortAzBtn = document.getElementById('btn-search-sort-az');
     if (!listEl) return;
+
+    if (sortRecentBtn) sortRecentBtn.classList.toggle('is-active', appState.searchSort !== 'alpha');
+    if (sortAzBtn) sortAzBtn.classList.toggle('is-active', appState.searchSort === 'alpha');
+
     const q = appState.searchQuery.toLowerCase();
     const lobeFilter = appState.searchLobeFilter;
     appState.searchHighlightNodeIds.clear();
 
+    const neuronTitleMap = new Map();
+    backendNeurons.forEach((n) => {
+        neuronTitleMap.set(n.id, String(n.title || '').replace(/_/g, ' '));
+    });
+
     const scored = [];
     backendNeurons.forEach((mem) => {
-        if (lobeFilter !== 'ALL' && mem.lobe !== lobeFilter) return;
+        const effLobe = getEffectiveLobe(mem);
+        if (lobeFilter !== 'ALL' && effLobe !== lobeFilter) return;
 
         let score = 0;
-        const titleClean = mem.title.replace(/_/g, ' ').toLowerCase();
-        const allCardsText = (mem.cards || []).map((c) => (c.text || '').toLowerCase()).join(' ');
+        const titleClean = String(mem.title || '').replace(/_/g, ' ');
+        const titleLower = titleClean.toLowerCase();
+        const allCardsText = (mem.cards || []).map((c) => (c.text || '').toLowerCase()).join('\n');
+        const lobeCfg = LOBE_CONFIG[effLobe];
+        const lobeName = lobeCfg ? lobeCfg.name : effLobe;
+        const lobeSub = lobeCfg ? lobeCfg.subtitle : '';
 
-        if (!q) score = 1;
-        else {
-            if (titleClean.includes(q)) score += 10;
-            if (allCardsText.includes(q)) score += 5;
+        let matchedSynapseTitle = null;
+        let matchedLobeText = null;
+
+        if (!q) {
+            score = 1;
+        } else {
+            if (titleLower.includes(q)) score += 12;
+            if (allCardsText.includes(q)) score += 7;
+
+            for (const lid of (mem.linked_neurons || [])) {
+                const linkedTitle = neuronTitleMap.get(lid);
+                if (linkedTitle && linkedTitle.toLowerCase().includes(q)) {
+                    score += 5;
+                    if (!matchedSynapseTitle) matchedSynapseTitle = linkedTitle;
+                }
+            }
+
+            if (lobeName.toLowerCase().includes(q)) {
+                score += 4;
+                matchedLobeText = lobeName;
+            } else if (lobeSub.toLowerCase().includes(q)) {
+                score += 4;
+                matchedLobeText = lobeSub;
+            }
         }
 
         if (score > 0) {
-            scored.push({ mem, score });
+            scored.push({ mem, score, effLobe, titleClean, matchedSynapseTitle, matchedLobeText });
             if (q && mem._mappedNodeCode) appState.searchHighlightNodeIds.add(mem._mappedNodeCode);
         }
     });
 
-    scored.sort((a, b) => b.score - a.score || (b.mem.timestamp || '').localeCompare(a.mem.timestamp || ''));
+    if (appState.searchSort === 'alpha') {
+        scored.sort((a, b) => a.titleClean.localeCompare(b.titleClean, 'it', { sensitivity: 'base' }));
+    } else {
+        scored.sort((a, b) => b.score - a.score || getNeuronSortDate(b.mem).localeCompare(getNeuronSortDate(a.mem)));
+    }
+
+    if (countEl) {
+        countEl.textContent = scored.length === 1 ? '1 risultato' : `${scored.length} risultati`;
+    }
+
     listEl.innerHTML = '';
 
     if (scored.length === 0) {
-        listEl.innerHTML = `<div class="p-4 text-center text-xs text-slate-400">Nessuna lavagna trovata per "${escapeHTML(appState.searchQuery)}".</div>`;
+        const emptyMsg = appState.searchQuery
+            ? `Nessuna lavagna trovata per "${escapeHTML(appState.searchQuery)}".`
+            : 'Nessuna lavagna presente in questo ambiente.';
+        listEl.innerHTML = `<div class="p-4 text-center text-xs text-slate-400">${emptyMsg}</div>`;
+        positionSearchPopover();
         return;
     }
 
-    scored.forEach(({ mem }) => {
-        const snippetHtml = extractBoardSnippet(mem, q);
-        const strokeCount = (mem.strokes || []).length;
-        const lobeCfg = getLobeStyle(mem.lobe);
+    scored.forEach(({ mem, effLobe, titleClean, matchedSynapseTitle, matchedLobeText }) => {
+        const snippetHtml = extractBoardSnippet(mem, q, { matchedSynapseTitle, matchedLobeText });
+        const lobeCfg = getLobeStyle(effLobe);
         const badgeColor = lobeCfg ? lobeCfg.hex : 'var(--accent-primary)';
-        const titleHtml = q
-            ? escapeHTML(mem.title.replace(/_/g, ' ')).replace(new RegExp(`(${q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi'), '<mark class="search-hl">$1</mark>')
-            : escapeHTML(mem.title.replace(/_/g, ' '));
+        const lobeLabel = getLobeDisplayLabel(effLobe);
+        const relTime = formatRelativeTime(getNeuronSortDate(mem));
+        const titleHtml = highlightQueryMatches(titleClean || 'Appunto', q);
 
         const card = document.createElement('div');
-        card.className = 'p-2-5 rounded-xl bg-glass-4 hover-row border-1 transition cursor-pointer flex flex-col gap-1';
+        card.className = 'search-result-item';
         card.addEventListener('click', () => {
             focusAndOpenMemory(mem);
             closeSearchPalette();
         });
         card.innerHTML = `
-            <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center justify-between gap-2 min-w-0">
                 <span class="text-xs font-semibold text-white truncate">${titleHtml}</span>
-                <span class="text-9 font-mono-code px-1-5 py-0-5 rounded bg-glass-10 flex-shrink-0" style="color:${badgeColor}">${mem.lobe.replace('CORTEX_', '')}</span>
+                <div class="flex items-center gap-1-5 flex-shrink-0">
+                    <span class="inline-flex items-center gap-1 text-9 font-mono-code px-1-5 py-0-5 rounded bg-glass-10" style="color:${badgeColor};display:inline-flex;align-items:center;gap:4px;">
+                        <span style="width:6px;height:6px;border-radius:999px;background:${badgeColor};flex-shrink:0;"></span>
+                        <span>${escapeHTML(lobeLabel)}</span>
+                    </span>
+                    ${relTime ? `<span class="text-9 font-mono-code text-slate-500">${escapeHTML(relTime)}</span>` : ''}
+                </div>
             </div>
             <p class="text-11 text-slate-300 leading-snug truncate">${snippetHtml}</p>
-            <div class="flex items-center justify-between text-9 font-mono-code text-slate-400 pt-0-5">
-                <span>${strokeCount} tratti • ${(mem.cards || []).length} schede</span>
-                <span>${mem._mappedNodeCode || ''}</span>
-            </div>
         `;
         listEl.appendChild(card);
     });
@@ -1196,26 +1726,86 @@ function toggleArchiveDrawer(forceState) {
     }
 }
 
+function renderArchiveLobeChips() {
+    const chipsEl = document.getElementById('archive-lobe-chips');
+    if (!chipsEl) return;
+
+    const counts = {};
+    LOBE_ORDER.forEach((k) => { counts[k] = 0; });
+    backendNeurons.forEach((m) => {
+        const k = getEffectiveLobe(m);
+        counts[k] = (counts[k] || 0) + 1;
+    });
+
+    const isAll = !appState.isolatedLobe;
+    let html = `
+        <button type="button" data-archive-lobe="ALL" class="search-lobe-chip ${isAll ? 'is-active' : ''}" style="--chip-color:var(--accent-primary);">
+            <span class="search-lobe-chip-label">Tutti</span>
+            <span class="search-lobe-chip-count">· ${backendNeurons.length}</span>
+        </button>
+    `;
+
+    LOBE_ORDER.forEach((lobeKey) => {
+        const cfg = LOBE_CONFIG[lobeKey];
+        const active = appState.isolatedLobe === lobeKey;
+        html += `
+            <button type="button" data-archive-lobe="${lobeKey}" class="search-lobe-chip ${active ? 'is-active' : ''}" style="--chip-color:${cfg.hex};">
+                <span class="search-lobe-chip-dot" style="background:${cfg.hex};box-shadow:0 0 8px ${cfg.hex};"></span>
+                <span class="search-lobe-chip-label">${escapeHTML(getLobeDisplayLabel(lobeKey))}</span>
+                <span class="search-lobe-chip-count">· ${counts[lobeKey] || 0}</span>
+            </button>
+        `;
+    });
+
+    chipsEl.innerHTML = html;
+    chipsEl.querySelectorAll('[data-archive-lobe]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const target = btn.dataset.archiveLobe;
+            setIsolatedLobe(target === 'ALL' ? null : target);
+        });
+    });
+}
+
 function renderArchiveList() {
+    renderArchiveLobeChips();
+
+    const filtered = appState.isolatedLobe
+        ? backendNeurons.filter((m) => getEffectiveLobe(m) === appState.isolatedLobe)
+        : backendNeurons;
+
     const lbl = document.getElementById('archive-count-lbl');
-    if (lbl) lbl.textContent = backendNeurons.length;
+    if (lbl) lbl.textContent = filtered.length;
     const container = document.getElementById('archive-list-container');
     if (!container) return;
     container.innerHTML = '';
 
-    if (backendNeurons.length === 0) {
-        container.innerHTML = `<p class="text-xs text-slate-400 py-6 text-center">Nessuna lavagna salvata.</p>`;
+    if (filtered.length === 0) {
+        if (appState.isolatedLobe && LOBE_CONFIG[appState.isolatedLobe]) {
+            const isoLabel = getLobeDisplayLabel(appState.isolatedLobe);
+            const emptyBox = document.createElement('div');
+            emptyBox.className = 'py-6 px-3 text-center flex flex-col items-center gap-2-5';
+            emptyBox.innerHTML = `
+                <p class="text-xs text-slate-400">Nessuna lavagna in <strong>${escapeHTML(isoLabel)}</strong>.</p>
+                <button type="button" class="liquid-btn px-3-5 py-2 rounded-xl text-11 font-mono-code font-semibold cursor-pointer">+ Nuova in ${escapeHTML(isoLabel)}</button>
+            `;
+            emptyBox.querySelector('button').addEventListener('click', () => createNewBoardNote(appState.isolatedLobe));
+            container.appendChild(emptyBox);
+        } else {
+            container.innerHTML = `<p class="text-xs text-slate-400 py-6 text-center">Nessuna lavagna salvata.</p>`;
+        }
         return;
     }
 
-    const sorted = [...backendNeurons].sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+    const sorted = [...filtered].sort((a, b) => getNeuronSortDate(b).localeCompare(getNeuronSortDate(a)));
     sorted.forEach((mem) => {
         const strokeCount = (mem.strokes || []).length;
         const cardCount = (mem.cards || []).length;
         const imgCount = (mem.images || []).length;
-        const lobeCfg = getLobeStyle(mem.lobe);
+        const effLobe = getEffectiveLobe(mem);
+        const lobeCfg = getLobeStyle(effLobe);
         const badgeColor = lobeCfg ? lobeCfg.hex : 'var(--accent-primary)';
         const isCurrent = mem.id === appState.activeNeuronId;
+        const relTime = formatRelativeTime(getNeuronSortDate(mem));
 
         const row = document.createElement('div');
         row.className = `p-3 rounded-2xl bg-glass-4 hover-row border-1 flex items-center justify-between gap-2 transition ${isCurrent ? 'ring-1-white' : ''}`;
@@ -1224,9 +1814,10 @@ function renderArchiveList() {
         info.className = 'min-w-0 flex-1 cursor-pointer';
         info.addEventListener('click', () => focusAndOpenMemory(mem));
         info.innerHTML = `
-            <div class="flex items-center gap-2">
-                <span class="text-9 font-mono-code px-1-5 py-0-5 rounded bg-glass-10" style="color:${badgeColor}">${mem.lobe.replace('CORTEX_', '')}</span>
-                <span class="text-10 font-mono-code text-slate-400">${strokeCount} tratti • ${cardCount} note${imgCount ? ` • ${imgCount} img` : ''}</span>
+            <div class="flex items-center gap-2 flex-wrap">
+                <span class="text-9 font-mono-code px-1-5 py-0-5 rounded bg-glass-10" style="color:${badgeColor}">${escapeHTML(getLobeDisplayLabel(effLobe))}</span>
+                <span class="text-10 font-mono-code text-slate-400">${strokeCount} tratti · ${cardCount} note${imgCount ? ` · ${imgCount} img` : ''}</span>
+                ${relTime ? `<span class="text-9 font-mono-code text-slate-500 ml-auto">${escapeHTML(relTime)}</span>` : ''}
             </div>
             <h4 class="text-xs font-semibold text-white truncate mt-1">${escapeHTML(mem.title.replace(/_/g, ' '))}</h4>
         `;
@@ -1349,7 +1940,15 @@ async function saveSettingsFromModal() {
     await persistBoardPrefs();
 
     syncLobeSelectOptions();
+    updateIsolatedLobeUI();
+    renderArchiveList();
     if (appState.cortexOpen) renderCortexLanes();
+    const searchPop = document.getElementById('search-results-popover');
+    if (searchPop && !searchPop.classList.contains('hidden')) {
+        renderSearchLobeFilters();
+        renderSearchIsolateBar();
+        renderSearchResults();
+    }
     closeSettingsModal();
     showToast('✓ Impostazioni salvate');
 }
@@ -1373,14 +1972,18 @@ function bindUIEvents() {
     });
     document.getElementById('vault-import-input').addEventListener('change', importVaultBackup);
 
-    // Ricerca Full-Text
+    // Badge Uscita Isolamento Ambiente
+    document.getElementById('btn-exit-isolated-brain').addEventListener('click', () => setIsolatedLobe(null));
+    document.getElementById('btn-exit-isolated-board').addEventListener('click', () => setIsolatedLobe(null));
+
+    // Ricerca Full-Text Tablet-First
     const searchInput = document.getElementById('vault-search-input');
     const clearSearchBtn = document.getElementById('clear-search-btn');
-    searchInput.addEventListener('focus', openSearchPalette);
+    searchInput.addEventListener('focus', () => openSearchPalette({ syncIsolation: true }));
     searchInput.addEventListener('input', (e) => {
         appState.searchQuery = e.target.value.trim();
         clearSearchBtn.classList.toggle('hidden', !appState.searchQuery);
-        openSearchPalette();
+        openSearchPalette({ syncIsolation: true });
     });
     clearSearchBtn.addEventListener('click', () => {
         searchInput.value = '';
@@ -1390,17 +1993,15 @@ function bindUIEvents() {
         renderSearchResults();
     });
     document.getElementById('btn-close-search').addEventListener('click', closeSearchPalette);
-    document.querySelectorAll('.lobe-pill').forEach((pill) => {
-        pill.addEventListener('click', () => {
-            appState.searchLobeFilter = pill.dataset.lobe || 'ALL';
-            document.querySelectorAll('.lobe-pill').forEach((p) => {
-                p.classList.remove('bg-glass-20', 'text-white');
-                p.classList.add('bg-glass-5', 'text-slate-400');
-            });
-            pill.classList.add('bg-glass-20', 'text-white');
-            pill.classList.remove('bg-glass-5', 'text-slate-400');
-            renderSearchResults();
-        });
+    document.getElementById('btn-search-sort-recent').addEventListener('click', (e) => {
+        e.stopPropagation();
+        appState.searchSort = 'recent';
+        renderSearchResults();
+    });
+    document.getElementById('btn-search-sort-az').addEventListener('click', (e) => {
+        e.stopPropagation();
+        appState.searchSort = 'alpha';
+        renderSearchResults();
     });
 
     // Midollo & Reset 3D
@@ -1628,7 +2229,7 @@ function bindUIEvents() {
             if (appState.activeView !== 'brain') switchView('brain');
             const inp = document.getElementById('vault-search-input');
             inp.focus();
-            openSearchPalette();
+            openSearchPalette({ syncIsolation: true });
             return;
         }
         if (appState.activeView === 'board' && !isTyping && (e.ctrlKey || e.metaKey)) {
@@ -1720,7 +2321,7 @@ async function bootstrap() {
             let target = backendNeurons.find((n) => n.title.replace(/_/g, ' ').toLowerCase() === clean.toLowerCase());
             if (!target) {
                 const active = backendNeurons.find((n) => n.id === appState.activeNeuronId);
-                target = await createNewBoardNote(active ? active.lobe : 'CORTEX_FRONTAL', null, clean, true);
+                target = await createNewBoardNote(active ? active.lobe : (appState.isolatedLobe || 'CORTEX_FRONTAL'), null, clean, true);
                 if (active && !(active.linked_neurons || []).includes(target.id)) {
                     active.linked_neurons = [...(active.linked_neurons || []), target.id];
                     await ThalamDB.putNeuron(active);
@@ -1795,10 +2396,15 @@ async function bootstrap() {
         }
         if (savedPrefs.inputMode) setInputMode(savedPrefs.inputMode, false);
         if (savedPrefs.dockSide) setDockSide(savedPrefs.dockSide, false);
+        if (savedPrefs.isolatedLobe && LOBE_ORDER.includes(savedPrefs.isolatedLobe)) {
+            appState.isolatedLobe = savedPrefs.isolatedLobe;
+            brainEngine.setIsolatedLobe(appState.isolatedLobe);
+        }
     } else {
         updateInputModeUI();
         updatePaperThemeUI();
     }
+    updateIsolatedLobeUI();
 
     const savedPalette = await ThalamDB.getMeta('custom_palette');
     if (Array.isArray(savedPalette) && savedPalette.length > 0) {
@@ -1854,8 +2460,11 @@ async function bootstrap() {
     syncConnectomeAndViews();
 
     if (backendNeurons.length > 0) {
-        // Pre-carica la prima lavagna in background restando sulla Vista 3D iniziale
-        openExistingNeuron(backendNeurons[0], backendNeurons[0]._mappedNodeCode || 'NODE', false);
+        // Pre-carica la prima lavagna in background (preferendo l'ambiente isolato se attivo)
+        const initialMem = appState.isolatedLobe
+            ? (backendNeurons.find((m) => getEffectiveLobe(m) === appState.isolatedLobe) || backendNeurons[0])
+            : backendNeurons[0];
+        openExistingNeuron(initialMem, initialMem._mappedNodeCode || 'NODE', false);
     }
 
     if ('serviceWorker' in navigator) {

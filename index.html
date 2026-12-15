@@ -85,18 +85,20 @@
                                 <button id="clear-search-btn" type="button" class="hidden text-xs text-slate-400 hover-white px-1 cursor-pointer">✕</button>
                             </div>
 
-                            <div id="search-results-popover" class="hidden fixed liquid-glass p-3-5 z-50 border-25 flex flex-col gap-2-5" style="width:min(390px, calc(100vw - 24px));background:rgba(8,11,19,0.98);box-shadow:0 24px 48px rgba(0,0,0,0.92);">
-                                <div class="flex items-center justify-between gap-1 overflow-x-auto pb-1 border-b-10">
-                                    <div class="flex items-center gap-1" id="search-lobe-filters">
-                                        <button type="button" data-lobe="ALL" class="lobe-pill px-2 py-0-5 rounded-lg text-10 font-mono-code bg-glass-20 text-white cursor-pointer">TUTTI</button>
-                                        <button type="button" data-lobe="CORTEX_FRONTAL" class="lobe-pill px-2 py-0-5 rounded-lg text-10 font-mono-code bg-glass-5 text-slate-400 hover-white cursor-pointer">FRONTALE</button>
-                                        <button type="button" data-lobe="CORTEX_TEMPORAL" class="lobe-pill px-2 py-0-5 rounded-lg text-10 font-mono-code bg-glass-5 text-slate-400 hover-white cursor-pointer">TEMPORALE</button>
-                                        <button type="button" data-lobe="CORTEX_PARIETAL" class="lobe-pill px-2 py-0-5 rounded-lg text-10 font-mono-code bg-glass-5 text-slate-400 hover-white cursor-pointer">PARIETALE</button>
-                                        <button type="button" data-lobe="SPINAL_LONGTERM" class="lobe-pill px-2 py-0-5 rounded-lg text-10 font-mono-code bg-glass-5 text-slate-400 hover-white cursor-pointer">MIDOLLO</button>
+                            <div id="search-results-popover" class="hidden fixed liquid-glass z-50 border-25 flex flex-col">
+                                <div class="search-popover-top">
+                                    <span id="search-results-count" class="text-10 font-mono-code text-slate-400 uppercase tracking-wider">0 risultati</span>
+                                    <div class="flex items-center gap-1-5 ml-auto">
+                                        <div class="search-sort-group" role="group" aria-label="Ordina risultati">
+                                            <button id="btn-search-sort-recent" type="button" data-sort="recent" class="search-sort-btn is-active">Recenti</button>
+                                            <button id="btn-search-sort-az" type="button" data-sort="alpha" class="search-sort-btn">A–Z</button>
+                                        </div>
+                                        <button id="btn-close-search" type="button" title="Chiudi ricerca (ESC)" aria-label="Chiudi ricerca" class="search-close-btn font-mono-code">✕</button>
                                     </div>
-                                    <button id="btn-close-search" type="button" class="text-10 font-mono-code text-slate-400 hover-white px-1-5 cursor-pointer">ESC</button>
                                 </div>
-                                <div id="search-results-list" class="max-h-72 overflow-y-auto space-y-1-5 pr-1"></div>
+                                <div id="search-lobe-filters" class="search-lobe-filters"></div>
+                                <div id="search-isolate-bar" class="hidden search-isolate-bar"></div>
+                                <div id="search-results-list" class="search-results-list"></div>
                             </div>
                         </div>
 
@@ -117,6 +119,14 @@
                     </div>
                 </header>
 
+                <!-- Badge Ambiente Isolato (Vista 3D / CORTEX) -->
+                <div id="brain-isolated-badge" class="hidden isolated-env-pill liquid-glass" role="status" aria-live="polite">
+                    <span id="brain-isolated-dot" class="isolated-env-dot"></span>
+                    <span class="text-10 font-mono-code uppercase tracking-wider text-slate-400 flex-shrink-0">Ambiente</span>
+                    <span id="brain-isolated-label" class="text-xs font-semibold text-white truncate"></span>
+                    <button id="btn-exit-isolated-brain" type="button" title="Mostra tutti gli ambienti" aria-label="Esci dall'ambiente isolato" class="isolated-env-exit">✕</button>
+                </div>
+
                 <!-- Canvas 3D Trattografia Cerebrale -->
                 <div id="vault-3d-container">
                     <canvas id="brainCanvas" class="w-full h-full block"></canvas>
@@ -130,9 +140,9 @@
                     </svg>
                 </button>
 
-                <!-- Vista CORTEX: Corsie Lobari Trascinabili -->
+                <!-- Vista CORTEX: Corsie Lobari Trascinabili + Spazio Ambiente Isolato -->
                 <div id="cortex-matrix-view" class="cortex-hidden">
-                    <div class="flex items-center justify-between px-1 flex-shrink-0">
+                    <div id="cortex-standard-header" class="flex items-center justify-between gap-2 px-1 flex-shrink-0">
                         <div class="flex items-center gap-2-5 min-w-0">
                             <span class="text-xs font-mono-code tracking-20 uppercase text-white font-semibold truncate">MAPPA CORTICALE // ORGANIZZAZIONE LOBARE</span>
                             <span class="hidden sm-inline text-11 font-mono-code text-slate-400">Trascina una lavagna tra le righe o clicca sul sottotitolo per rinominarlo</span>
@@ -142,6 +152,7 @@
                         </button>
                     </div>
                     <div id="cortex-lanes-container"></div>
+                    <div id="cortex-isolated-view" class="hidden"></div>
                 </div>
 
                 <!-- Tooltip Anatomico Hover -->
@@ -344,6 +355,12 @@
                         <span id="save-status-pill" title="Stato salvataggio IndexedDB" class="px-2 py-1 rounded-xl bg-glass-4 text-11 font-mono-code text-emerald-300 flex-shrink-0">
                             ✓
                         </span>
+                    </div>
+
+                    <div id="board-isolated-badge" class="hidden isolated-env-pill isolated-env-pill-board liquid-glass" role="status" aria-live="polite">
+                        <span id="board-isolated-dot" class="isolated-env-dot"></span>
+                        <span id="board-isolated-label" class="isolated-env-text text-11 font-semibold text-white truncate"></span>
+                        <button id="btn-exit-isolated-board" type="button" title="Esci dall'ambiente isolato" aria-label="Esci dall'ambiente isolato" class="isolated-env-exit">✕</button>
                     </div>
 
                     <div id="note-attachments-bar" class="hidden liquid-glass"></div>
@@ -567,6 +584,7 @@
                         <span class="text-xs font-mono-code uppercase tracking-wider accent-text">Archivio Lavagne</span>
                         <button id="btn-close-archive" type="button" class="text-xs font-mono-code text-slate-400 hover-white cursor-pointer">CHIUDI ✕</button>
                     </div>
+                    <div id="archive-lobe-chips" class="archive-lobe-chips border-b-10"></div>
                     <div id="archive-list-container" class="flex-1 overflow-y-auto p-3 space-y-2"></div>
                 </div>
 

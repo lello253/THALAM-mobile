@@ -1,5 +1,5 @@
 // ============================================================================
-// THALAM // MOTORE OCR EVOLUTO (PIPELINE VETTORIALE MULTI-RIGA + AI VISION)
+// THALAM // MOTORE OCR EVOLUTO (MULTI-PASS VETTORIALE + AI VISION CONTESTUALE)
 // ============================================================================
 
 import { finalizeStrokeBounds, renderStrokeToContext } from './ink-engine.js';
@@ -8,10 +8,7 @@ const TESSERACT_CDN_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tess
 const TESSDATA_BEST_PATH = 'https://tessdata.projectnaptha.com/4.0.0_best';
 const GEMINI_VISION_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
 const GEMINI_TIMEOUT_MS = 10000;
-
-const GEMINI_OCR_PROMPT =
-    "Trascrivi fedelmente in testo semplice solo ciò che è scritto a mano nell'immagine (lingua principale italiano). " +
-    'Mantieni a capo, elenchi puntati e formule matematiche/simboli. Non aggiungere spiegazioni, virgolette o markdown extra.';
+const GEMINI_TEST_TIMEOUT_MS = 8000;
 
 let scriptLoadPromise = null;
 let workerInstance = null;
@@ -119,6 +116,7 @@ function computeStrokeMetrics(stroke) {
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
+    let pathLen = 0;
     const pts = stroke.points || [];
     for (let i = 0; i < pts.length; i++) {
         const p = pts[i];
@@ -126,9 +124,12 @@ function computeStrokeMetrics(stroke) {
         if (p.y < minY) minY = p.y;
         if (p.x > maxX) maxX = p.x;
         if (p.y > maxY) maxY = p.y;
+        if (i > 0) {
+            pathLen += Math.hypot(p.x - pts[i - 1].x, p.y - pts[i - 1].y);
+        }
     }
     if (!Number.isFinite(minX)) {
-        return { stroke, minX: 0, minY: 0, maxX: 0, maxY: 0, w: 0, h: 0, cx: 0, cy: 0 };
+        return { stroke, minX: 0, minY: 0, maxX: 0, maxY: 0, w: 0, h: 0, cx: 0, cy: 0, pathLen: 0 };
     }
     const w = Math.max(0.5, maxX - minX);
     const h = Math.max(0.5, maxY - minY);
@@ -141,7 +142,8 @@ function computeStrokeMetrics(stroke) {
         w,
         h,
         cx: (minX + maxX) * 0.5,
-        cy: (minY + maxY) * 0.5
+        cy: (minY + maxY) * 0.5,
+        pathLen
     };
 }
 
@@ -192,11 +194,9 @@ export function segmentStrokesIntoLines(strokes) {
 
     const metrics = source.map(computeStrokeMetrics);
     const allHeights = metrics.map((m) => m.h).sort((a, b) => a - b);
-    // Usa il 60° percentile come altezza di riferimento per evitare che puntini/accenti schiaccino la mediana
     const refIdx = Math.min(allHeights.length - 1, Math.floor(allHeights.length * 0.6));
     const refHeight = Math.max(10, allHeights[refIdx] || 24);
 
-    // Distingue i tratti corpo principale da puntini su i/j e accenti brevi
     const mainItems = [];
     const diacritics = [];
     for (const m of metrics) {
@@ -205,12 +205,10 @@ export function segmentStrokesIntoLines(strokes) {
         else mainItems.push(m);
     }
 
-    // Se tutti i tratti sono minuscoli (es. punteggiatura isolata), raggruppali normalmente
     const baseItems = mainItems.length > 0 ? mainItems : metrics;
     const orphanMarks = mainItems.length > 0 ? diacritics : [];
     const medianBodyH = Math.max(10, computeMedian(baseItems.map((m) => m.h)));
 
-    // Ordina dall'alto al basso
     const sortedTopDown = [...baseItems].sort((a, b) => a.cy - b.cy || a.minX - b.minX);
     const lines = [];
 
@@ -235,8 +233,7 @@ export function segmentStrokesIntoLines(strokes) {
 
         if (bestLine) {
             bestLine.items.push(item);
-            const updated = finalizeLineMeta(bestLine.items);
-            Object.assign(bestLine, updated);
+            Object.assign(bestLine, finalizeLineMeta(bestLine.items));
         } else {
             lines.push(finalizeLineMeta([item]));
         }
@@ -256,7 +253,6 @@ export function segmentStrokesIntoLines(strokes) {
                         ? mark.cx - (line.maxX + horizPad)
                         : 0;
 
-            // Privilegia la riga immediatamente sotto il puntino/accento
             const isBelow = line.cy >= mark.cy - medianBodyH * 0.15;
             const vertDist = isBelow
                 ? Math.max(0, line.minY - mark.maxY)
@@ -277,7 +273,6 @@ export function segmentStrokesIntoLines(strokes) {
         }
     }
 
-    // Ordina le righe dall'alto al basso e i tratti di ogni riga da sinistra a destra
     lines.sort((a, b) => a.cy - b.cy);
     return lines.map((line) => {
         line.items.sort((a, b) => a.minX - b.minX || a.cx - b.cx);
@@ -350,12 +345,58 @@ export function deskewLineStrokes(line) {
     }));
 }
 
-function applyCrispBinarization(ctx, width, height) {
+/**
+ * Soglia adattiva Otsu con rampa morbida per preservare anti-aliasing leggero
+ * evitando la chiusura degli occhielli di lettere strette (e, a, o, m).
+ */
+function applyAdaptiveOtsuSoftThreshold(ctx, width, height) {
     const imgData = ctx.getImageData(0, 0, width, height);
     const data = imgData.data;
+    const hist = new Uint32Array(256);
+    const total = width * height;
+
+    for (let i = 0; i < data.length; i += 4) {
+        const lum = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+        hist[lum]++;
+    }
+
+    let sumAll = 0;
+    for (let t = 0; t < 256; t++) sumAll += t * hist[t];
+
+    let sumB = 0;
+    let wB = 0;
+    let maxVar = -1;
+    let otsuT = 178;
+
+    for (let t = 0; t < 256; t++) {
+        wB += hist[t];
+        if (wB === 0) continue;
+        const wF = total - wB;
+        if (wF === 0) break;
+        sumB += t * hist[t];
+        const mB = sumB / wB;
+        const mF = (sumAll - sumB) / wF;
+        const diff = mB - mF;
+        const varBetween = wB * wF * diff * diff;
+        if (varBetween > maxVar) {
+            maxVar = varBetween;
+            otsuT = t;
+        }
+    }
+
+    // Limita la soglia in una fascia sicura per evitare derive su righe quasi vuote
+    const threshold = Math.max(142, Math.min(212, otsuT));
+    const halfBand = 16;
+    const low = threshold - halfBand;
+    const high = threshold + halfBand;
+    const span = high - low;
+
     for (let i = 0; i < data.length; i += 4) {
         const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-        const out = lum < 178 ? 0 : 255;
+        let out;
+        if (lum <= low) out = 0;
+        else if (lum >= high) out = 255;
+        else out = Math.round(((lum - low) / span) * 255);
         data[i] = out;
         data[i + 1] = out;
         data[i + 2] = out;
@@ -365,8 +406,10 @@ function applyCrispBinarization(ctx, width, height) {
 }
 
 /**
- * Rasterizza una singola riga vettoriale con target altezza 72px (~300 DPI),
- * padding 44px, spessore uniforme 4.5-5.5px e binarizzazione ad alto contrasto.
+ * Rasterizza una singola riga vettoriale:
+ * - altezza target 84px, padding 56px orizzontale / 48px verticale
+ * - spessore adattivo alla densità (3.8px–5.0px) per non chiudere e/a/o/m
+ * - soglia adattiva Otsu morbida.
  */
 export function rasterizeLineForOCR(lineStrokes) {
     if (!Array.isArray(lineStrokes) || lineStrokes.length === 0) return null;
@@ -375,6 +418,7 @@ export function rasterizeLineForOCR(lineStrokes) {
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
+    let totalPathLen = 0;
 
     for (const s of lineStrokes) {
         const pts = s.points || [];
@@ -384,6 +428,9 @@ export function rasterizeLineForOCR(lineStrokes) {
             if (p.y < minY) minY = p.y;
             if (p.x > maxX) maxX = p.x;
             if (p.y > maxY) maxY = p.y;
+            if (i > 0) {
+                totalPathLen += Math.hypot(p.x - pts[i - 1].x, p.y - pts[i - 1].y);
+            }
         }
     }
     if (!Number.isFinite(minX)) return null;
@@ -391,16 +438,17 @@ export function rasterizeLineForOCR(lineStrokes) {
     const rawW = Math.max(8, maxX - minX);
     const rawH = Math.max(8, maxY - minY);
 
-    // Scala altezza utile della riga al target ottimale di 72px
-    const targetH = 72;
+    // Target ottimale 84px per la singola riga
+    const targetH = 84;
     let scale = Math.max(0.55, Math.min(6.0, targetH / rawH));
     if (rawW * scale > 2400) {
         scale = Math.max(0.5, 2400 / rawW);
     }
 
-    const padding = 44;
-    const canvasW = Math.ceil(rawW * scale) + padding * 2;
-    const canvasH = Math.ceil(rawH * scale) + padding * 2;
+    const padX = 56;
+    const padY = 48;
+    const canvasW = Math.ceil(rawW * scale) + padX * 2;
+    const canvasH = Math.ceil(rawH * scale) + padY * 2;
 
     const canvas = document.createElement('canvas');
     canvas.width = canvasW;
@@ -411,13 +459,16 @@ export function rasterizeLineForOCR(lineStrokes) {
     ctx.fillRect(0, 0, canvasW, canvasH);
 
     const transform = (wx, wy) => ({
-        x: (wx - minX) * scale + padding,
-        y: (wy - minY) * scale + padding
+        x: (wx - minX) * scale + padX,
+        y: (wy - minY) * scale + padY
     });
 
-    // Spessore uniforme ~4.8px (range 4.5–5.5px) proporzionale all'altezza target
-    const renderedH = rawH * scale;
-    const targetRasterStrokePx = Math.max(4.5, Math.min(5.5, renderedH * 0.068));
+    // Densità lineare nello spazio scalato: tratti fitti -> tratto più fine (3.8px), radi -> fino a 5.0px
+    const scaledLen = totalPathLen * scale;
+    const scaledW = Math.max(1, rawW * scale);
+    const densityRatio = scaledLen / scaledW; // tipicamente 2.5 (rado) .. 9+ (fitto/corsivo stretto)
+    const densityT = Math.max(0, Math.min(1, (densityRatio - 2.5) / 6.0));
+    const targetRasterStrokePx = 5.0 - densityT * 1.2; // [3.8px .. 5.0px]
     const uniformWorldSize = targetRasterStrokePx / scale;
 
     for (const s of lineStrokes) {
@@ -437,23 +488,30 @@ export function rasterizeLineForOCR(lineStrokes) {
         );
     }
 
-    applyCrispBinarization(ctx, canvasW, canvasH);
+    applyAdaptiveOtsuSoftThreshold(ctx, canvasW, canvasH);
     return canvas;
 }
 
 /**
- * Rasterizza l'intera selezione in un'immagine pulita ad alta risoluzione
- * (usata da AI Vision e compatibile con eventuali chiamate dirette).
+ * Rasterizza l'intera selezione ad alta risoluzione per AI Vision:
+ * - maxSide 1600px, sfondo bianco puro #ffffff, padding 56px
+ * - include gli evidenziatori in giallo chiaro semitrasparente rgba(253, 224, 71, 0.35) sotto l'inchiostro #0f172a
  */
-export function rasterizeStrokesForOCR(strokes, { inkColor = '#0f172a', binarize = false } = {}) {
-    const sourceStrokes = filterTextStrokes(strokes);
-    if (sourceStrokes.length === 0) return null;
+export function rasterizeStrokesForOCR(strokes, { inkColor = '#0f172a', includeHighlighters = true, binarize = false } = {}) {
+    if (!Array.isArray(strokes) || strokes.length === 0) return null;
+
+    const validStrokes = strokes.filter((s) => s && s.points && s.points.length > 0);
+    if (validStrokes.length === 0) return null;
+
+    const penStrokes = validStrokes.filter((s) => !s.isHighlighter);
+    const hlStrokes = includeHighlighters ? validStrokes.filter((s) => s.isHighlighter) : [];
+    const boundsSource = penStrokes.length > 0 ? validStrokes : validStrokes;
 
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
-    for (const s of sourceStrokes) {
+    for (const s of boundsSource) {
         if (s.minX === undefined) finalizeStrokeBounds(s);
         if (s.minX < minX) minX = s.minX;
         if (s.minY < minY) minY = s.minY;
@@ -463,16 +521,19 @@ export function rasterizeStrokesForOCR(strokes, { inkColor = '#0f172a', binarize
 
     const rawW = Math.max(16, maxX - minX);
     const rawH = Math.max(16, maxY - minY);
-
-    let scale = 2.6;
     const maxDim = Math.max(rawW, rawH);
+
+    const maxSide = 1600;
+    const padding = 56;
+    const maxInner = maxSide - padding * 2;
+    let scale = 2.8;
     if (maxDim < 220) {
-        scale = Math.min(4.0, 680 / maxDim);
-    } else if (maxDim * scale > 1600) {
-        scale = Math.max(1.0, 1600 / maxDim);
+        scale = Math.min(4.0, 720 / maxDim);
+    }
+    if (maxDim * scale > maxInner) {
+        scale = Math.max(0.8, maxInner / maxDim);
     }
 
-    const padding = 56;
     const canvasW = Math.ceil(rawW * scale) + padding * 2;
     const canvasH = Math.ceil(rawH * scale) + padding * 2;
 
@@ -489,8 +550,31 @@ export function rasterizeStrokesForOCR(strokes, { inkColor = '#0f172a', binarize
         y: (wy - minY) * scale + padding
     });
 
+    // 1. Evidenziatori in giallo chiaro semitrasparente sotto il testo (se abilitati)
+    for (const s of hlStrokes) {
+        const pts = s.points;
+        if (!pts || pts.length === 0) continue;
+        ctx.save();
+        ctx.strokeStyle = 'rgba(253, 224, 71, 0.35)';
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = Math.max(10, (s.size || 3.2) * 3.2 * scale);
+        ctx.beginPath();
+        const p0 = transform(pts[0].x, pts[0].y);
+        ctx.moveTo(p0.x, p0.y);
+        for (let i = 1; i < pts.length; i++) {
+            const p = transform(pts[i].x, pts[i].y);
+            ctx.lineTo(p.x, p.y);
+        }
+        if (pts.length === 1) ctx.lineTo(p0.x + 0.1, p0.y + 0.1);
+        ctx.stroke();
+        ctx.restore();
+    }
+
+    // 2. Tratti penna anti-aliased #0f172a nitidi sopra gli evidenziatori
+    const drawPenSource = penStrokes.length > 0 ? penStrokes : validStrokes;
     const minWorldSize = 3.2 / scale;
-    for (const s of sourceStrokes) {
+    for (const s of drawPenSource) {
         renderStrokeToContext(
             ctx,
             {
@@ -508,44 +592,63 @@ export function rasterizeStrokesForOCR(strokes, { inkColor = '#0f172a', binarize
     }
 
     if (binarize) {
-        applyCrispBinarization(ctx, canvasW, canvasH);
+        applyAdaptiveOtsuSoftThreshold(ctx, canvasW, canvasH);
     }
     return canvas;
 }
 
 // ----------------------------------------------------------------------------
-// 3. PULIZIA TESTO RICONOSCIUTO (OTTIMIZZATA PER L'ITALIANO)
+// 3. POST-PROCESSING LINGUISTICO ITALIANO MIRATO
 // ----------------------------------------------------------------------------
-export function cleanRecognizedText(rawText) {
+export function postProcessItalianOCR(rawText) {
     if (!rawText) return '';
     const rawLines = String(rawText).replace(/\r\n/g, '\n').split('\n');
     const cleaned = [];
 
     for (const raw of rawLines) {
-        const wasBlank = !raw.trim();
-        if (wasBlank) {
+        if (!raw.trim()) {
             if (cleaned.length > 0 && cleaned[cleaned.length - 1] !== '') {
                 cleaned.push('');
             }
             continue;
         }
 
-        const line = raw
-            // Pipe in mezzo a parola spesso corrisponde a 'l' o 'i'
+        let line = raw
+            // 1. Pipe dentro parole o davanti a lettera minuscola -> 'l'
             .replace(/([A-Za-zÀ-ÖØ-öø-ÿ])\|([A-Za-zÀ-ÖØ-öø-ÿ])/g, '$1l$2')
-            // Pipe iniziale prima di una lettera minuscola
             .replace(/(^|\s)\|([a-zà-öø-ÿ])/g, '$1l$2')
-            // Pipe isolato tra spazi
             .replace(/(^|\s)\|(?=\s|$)/g, '$1')
-            // Artefatti isolati ai margini
-            .replace(/^[~`_\\]+\s*/, '')
-            .replace(/\s*[~`_\\]+$/, '')
+            // 2. Artefatti spuri ai bordi della riga
+            .replace(/^[~`_^\\|]+\s*/, '')
+            .replace(/\s*[~`_^\\|]+$/, '');
+
+        // 3. '0' (singoli o doppi) circondati da lettere -> 'o' (es. n0ta -> nota, c00rd -> coord; preserva numeri puri)
+        let prev;
+        do {
+            prev = line;
+            line = line.replace(
+                /([A-Za-zÀ-ÖØ-öø-ÿ])(0+)([A-Za-zÀ-ÖØ-öø-ÿ])/g,
+                (_, a, zeros, b) => `${a}${'o'.repeat(zeros.length)}${b}`
+            );
+        } while (line !== prev);
+
+        // 4. '1' circondato da lettere -> 'l' (es. pa1azzo -> palazzo, preservando numeri puri)
+        do {
+            prev = line;
+            line = line.replace(/([A-Za-zÀ-ÖØ-öø-ÿ])1([A-Za-zÀ-ÖØ-öø-ÿ])/g, '$1l$2');
+        } while (line !== prev);
+
+        // 5. Spazi prima della punteggiatura, spazi multipli e artefatti singoli spuri ai margini
+        line = line
+            .replace(/\s+([,.;:!?)\]])/g, '$1')
+            .replace(/([(\[])\s+/g, '$1')
             .replace(/[ \t]{2,}/g, ' ')
+            .replace(/^[.,;:'"\\/-]\s+/, '')
+            .replace(/\s+[\\/_~`^]$/, '')
             .trim();
 
-        // Se la riga non era vuota ma conteneva solo artefatti/rumore, scartala senza creare righe vuote
         if (!line) continue;
-        if (/^[|`~_.,'"\\-]+$/.test(line) && line.length <= 2) continue;
+        if (/^[|`~_.,'"\\^/-]+$/.test(line) && line.length <= 2) continue;
         cleaned.push(line);
     }
 
@@ -555,32 +658,130 @@ export function cleanRecognizedText(rawText) {
     return cleaned.join('\n').trim();
 }
 
+export function cleanRecognizedText(rawText) {
+    return postProcessItalianOCR(rawText);
+}
+
 function cleanAiVisionText(rawText) {
     if (!rawText) return '';
     let txt = String(rawText).replace(/\r\n/g, '\n').trim();
-    // Rimuove eventuali blocchi markdown ``` ... ``` se presenti
     const fenced = txt.match(/^```(?:\w+)?\n([\s\S]*?)\n```$/);
     if (fenced) txt = fenced[1].trim();
     return txt;
 }
 
 // ----------------------------------------------------------------------------
-// 4. MOTORE AI VISION OPZIONALE (GEMINI 2.5 FLASH)
+// 4. PROMPT CONTESTUALE AI VISION & VERIFICA API KEY (GEMINI 2.5 FLASH)
 // ----------------------------------------------------------------------------
-async function recognizeWithGeminiVision(strokes, apiKey) {
-    const cleanKey = String(apiKey || '').trim();
-    if (!cleanKey) throw new Error('API key Gemini non configurata.');
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        throw new Error('Dispositivo offline.');
+export function buildGeminiOcrPrompt({ contextTitle = '', contextLobe = '', outputMode = 'text' } = {}) {
+    const cleanTitle = String(contextTitle || '').replace(/_/g, ' ').trim();
+    const cleanLobe = String(contextLobe || '').trim();
+
+    let modeInstruction;
+    if (outputMode === 'schema') {
+        modeInstruction =
+            "Trascrivi gli appunti schematici scritti a mano nell'immagine (lingua principale italiano) " +
+            'conservando fedelmente la struttura: usa punti elenco "• ", rientri con spazi e frecce "→" dove sono presenti collegamenti o relazioni. ' +
+            'Se alcune parole sono evidenziate in giallo, trascrivile normalmente nel loro contesto. Non aggiungere commenti, virgolette o markdown extra.';
+    } else if (outputMode === 'formulas') {
+        modeInstruction =
+            "Trascrivi fedelmente appunti, simboli ed equazioni scritti a mano nell'immagine (lingua principale italiano), " +
+            'usando simboli matematici Unicode puliti e leggibili (α, β, γ, Δ, π, Ω, ≤, ≥, ≠, →, ∑, √, ², ³, ∞, ±, ×, ÷) ' +
+            'senza blocchi LaTeX, virgolette o spiegazioni extra.';
+    } else {
+        modeInstruction =
+            "Trascrivi fedelmente in testo semplice e paragrafi puliti solo ciò che è scritto a mano nell'immagine (lingua principale italiano). " +
+            'Mantieni gli a capo logici. Non aggiungere spiegazioni, virgolette o markdown extra.';
     }
 
-    const canvas = rasterizeStrokesForOCR(strokes, { inkColor: '#0f172a', binarize: false });
+    if (cleanTitle || cleanLobe) {
+        const ctxParts = [];
+        if (cleanTitle) ctxParts.push(`titolo lavagna "${cleanTitle}"`);
+        if (cleanLobe) ctxParts.push(`area/materia "${cleanLobe}"`);
+        return `${modeInstruction} Contesto semantico per disambiguare termini tecnici o sigle: ${ctxParts.join(', ')}.`;
+    }
+    return modeInstruction;
+}
+
+function classifyGeminiHttpError(status, detail = '') {
+    const low = String(detail || '').toLowerCase();
+    if (status === 400 || status === 401 || status === 403 || low.includes('api key')) {
+        return 'Chiave API non valida o non autorizzata';
+    }
+    if (status === 429 || low.includes('quota') || low.includes('rate')) {
+        return 'Quota API esaurita (limite raggiunto)';
+    }
+    if (status >= 500) {
+        return `Servizio Gemini temporaneamente non disponibile (${status})`;
+    }
+    return `Errore HTTP ${status}`;
+}
+
+export async function testGeminiApiKey(apiKey) {
+    const cleanKey = String(apiKey || '').trim();
+    if (!cleanKey) {
+        return { ok: false, reason: 'Inserisci una Gemini API Key prima di testare.' };
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return { ok: false, reason: 'Dispositivo offline' };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), GEMINI_TEST_TIMEOUT_MS);
+    try {
+        const res = await fetch(`${GEMINI_VISION_URL}?key=${encodeURIComponent(cleanKey)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+                contents: [{ parts: [{ text: 'Rispondi solo OK.' }] }],
+                generationConfig: { maxOutputTokens: 8, temperature: 0 }
+            })
+        });
+        if (!res.ok) {
+            let errDetail = '';
+            try {
+                const errJson = await res.json();
+                errDetail = errJson?.error?.message || '';
+            } catch {}
+            return { ok: false, reason: classifyGeminiHttpError(res.status, errDetail) };
+        }
+        return { ok: true, message: 'Connessa e attiva' };
+    } catch (err) {
+        if (err && err.name === 'AbortError') {
+            return { ok: false, reason: 'Timeout connessione (> 8s)' };
+        }
+        return { ok: false, reason: 'Errore di rete o connessione bloccata' };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function recognizeWithGeminiVision(strokes, { apiKey, contextTitle = '', contextLobe = '', outputMode = 'text' }) {
+    const cleanKey = String(apiKey || '').trim();
+    if (!cleanKey) {
+        const e = new Error('Chiave API non configurata');
+        e.userReason = 'Chiave API non configurata';
+        throw e;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        const e = new Error('Dispositivo offline');
+        e.userReason = 'Dispositivo offline';
+        throw e;
+    }
+
+    const canvas = rasterizeStrokesForOCR(strokes, {
+        inkColor: '#0f172a',
+        includeHighlighters: true,
+        binarize: false
+    });
     if (!canvas) {
-        return { text: '', confidence: 0, engine: 'ai-vision', fallbackUsed: false };
+        return { text: '', confidence: 0, engine: 'ai-vision', fallbackUsed: false, outputMode };
     }
 
     const dataUrl = canvas.toDataURL('image/png');
     const base64Data = dataUrl.split(',')[1];
+    const promptText = buildGeminiOcrPrompt({ contextTitle, contextLobe, outputMode });
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
@@ -593,7 +794,7 @@ async function recognizeWithGeminiVision(strokes, apiKey) {
             body: JSON.stringify({
                 contents: [{
                     parts: [
-                        { text: GEMINI_OCR_PROMPT },
+                        { text: promptText },
                         {
                             inline_data: {
                                 mime_type: 'image/png',
@@ -609,7 +810,15 @@ async function recognizeWithGeminiVision(strokes, apiKey) {
         });
 
         if (!res.ok) {
-            throw new Error(`Gemini Vision HTTP ${res.status}`);
+            let errDetail = '';
+            try {
+                const errJson = await res.json();
+                errDetail = errJson?.error?.message || '';
+            } catch {}
+            const reason = classifyGeminiHttpError(res.status, errDetail);
+            const e = new Error(reason);
+            e.userReason = reason;
+            throw e;
         }
 
         const payload = await res.json();
@@ -620,20 +829,73 @@ async function recognizeWithGeminiVision(strokes, apiKey) {
             text,
             confidence: text ? 98 : 0,
             engine: 'ai-vision',
-            fallbackUsed: false
+            fallbackUsed: false,
+            outputMode
         };
+    } catch (err) {
+        if (err && err.name === 'AbortError') {
+            const te = new Error('Timeout connessione (> 10s)');
+            te.userReason = 'Timeout connessione';
+            throw te;
+        }
+        throw err;
     } finally {
         clearTimeout(timer);
     }
 }
 
 // ----------------------------------------------------------------------------
-// 5. PIPELINE TESSERACT OFFLINE RIGA PER RIGA
+// 5. RICONOSCIMENTO MULTI-PASS LOCALE (recognizeLineSmart)
 // ----------------------------------------------------------------------------
-async function recognizeWithLocalVectorTesseract(strokes, onProgress = null) {
+function computeReadabilityScore(text, confidence) {
+    if (!text) return -10;
+    const alphaNum = (text.match(/[A-Za-zÀ-ÖØ-öø-ÿ0-9]/g) || []).length;
+    const total = text.replace(/\s+/g, '').length || 1;
+    const alphaRatio = alphaNum / total;
+    return confidence + alphaRatio * 18 + Math.min(10, text.length * 0.4);
+}
+
+function isDirtyLineResult(text) {
+    if (!text) return true;
+    const compact = text.replace(/\s+/g, '');
+    if (!compact) return true;
+    const alphaNum = (compact.match(/[A-Za-zÀ-ÖØ-öø-ÿ0-9]/g) || []).length;
+    return alphaNum / compact.length < 0.65;
+}
+
+export async function recognizeLineSmart(worker, canvas, lineMeta = { width: 200, height: 40 }) {
+    const runPass = async (psm) => {
+        await worker.setParameters({
+            tessedit_pageseg_mode: psm,
+            preserve_interword_spaces: '1',
+            user_defined_dpi: '300'
+        }).catch(() => {});
+        const res = await worker.recognize(canvas);
+        const text = postProcessItalianOCR(res?.data?.text || '');
+        const confidence = Math.max(0, Math.min(100, Number(res?.data?.confidence) || 0));
+        return { text, confidence, psm };
+    };
+
+    // Pass 1: Single Text Line (PSM 7)
+    const first = await runPass('7');
+    if (first.confidence >= 68 && first.text && !isDirtyLineResult(first.text)) {
+        return first;
+    }
+
+    // Pass 2: se riga corta -> PSM 8 (Single Word), altrimenti -> PSM 6 (Uniform Block)
+    const aspect = (lineMeta?.width || 1) / Math.max(1, lineMeta?.height || 1);
+    const secondPsm = aspect < 3.5 ? '8' : '6';
+    const second = await runPass(secondPsm);
+
+    const score1 = computeReadabilityScore(first.text, first.confidence);
+    const score2 = computeReadabilityScore(second.text, second.confidence);
+    return score2 > score1 ? second : first;
+}
+
+async function recognizeWithLocalVectorTesseract(strokes, onProgress = null, outputMode = 'text') {
     const lines = segmentStrokesIntoLines(strokes);
     if (lines.length === 0) {
-        return { text: '', confidence: 0, engine: 'local', fallbackUsed: false };
+        return { text: '', confidence: 0, engine: 'local', fallbackUsed: false, outputMode };
     }
 
     activeProgressCallback = onProgress;
@@ -649,39 +911,24 @@ async function recognizeWithLocalVectorTesseract(strokes, onProgress = null) {
             const canvas = rasterizeLineForOCR(deskewed);
             if (!canvas) continue;
 
-            // PSM 7 (Single Line) per righe normali; PSM 6 se c'è un solo blocco molto alto multi-riga
-            const isTallSingleBlock =
-                lines.length === 1 &&
-                line.height > 120 &&
-                line.width / Math.max(1, line.height) < 2.2;
-            const psm = isTallSingleBlock ? '6' : '7';
-
-            await worker.setParameters({
-                tessedit_pageseg_mode: psm,
-                preserve_interword_spaces: '1',
-                user_defined_dpi: '300'
-            }).catch(() => {});
-
-            const result = await worker.recognize(canvas);
-            const lineText = cleanRecognizedText(result?.data?.text || '');
-            if (lineText) {
-                recognizedLines.push(lineText);
-                const conf = Math.max(0, Math.min(100, Number(result?.data?.confidence) || 0));
-                weightedConfSum += conf * lineText.length;
-                totalChars += lineText.length;
+            const best = await recognizeLineSmart(worker, canvas, line);
+            if (best.text) {
+                recognizedLines.push(best.text);
+                weightedConfSum += best.confidence * best.text.length;
+                totalChars += best.text.length;
             }
         }
 
-        const text = cleanRecognizedText(recognizedLines.join('\n'));
+        const text = postProcessItalianOCR(recognizedLines.join('\n'));
         const confidence = totalChars > 0 ? Math.round(weightedConfSum / totalChars) : 0;
-        return { text, confidence, engine: 'local', fallbackUsed: false };
+        return { text, confidence, engine: 'local', fallbackUsed: false, outputMode };
     } finally {
         activeProgressCallback = null;
     }
 }
 
 // ----------------------------------------------------------------------------
-// 6. ENTRY POINT UNIFICATO (DUAL-MODE: AI VISION + FALLBACK LOCALE OFFLINE)
+// 6. ENTRY POINT UNIFICATO (DUAL-MODE: AI VISION CONTESTUALE + FALLBACK LOCALE)
 // ----------------------------------------------------------------------------
 export async function recognizeHandwriting(strokes, onProgressOrOptions = null, extraOptions = null) {
     let onProgress = null;
@@ -698,26 +945,43 @@ export async function recognizeHandwriting(strokes, onProgressOrOptions = null, 
     const apiKey = String(opts.apiKey || '').trim();
     const useAiVision = Boolean(opts.useAiVision);
     const forceEngine = opts.forceEngine || 'auto'; // 'auto' | 'local' | 'ai-vision'
+    const contextTitle = String(opts.contextTitle || '').trim();
+    const contextLobe = String(opts.contextLobe || '').trim();
+    const outputMode = ['text', 'schema', 'formulas'].includes(opts.outputMode) ? opts.outputMode : 'text';
     const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
 
     const shouldTryAi =
         forceEngine === 'ai-vision'
             ? Boolean(apiKey)
-            : (forceEngine !== 'local' && Boolean(apiKey) && useAiVision && isOnline);
+            : (forceEngine !== 'local' && Boolean(apiKey) && useAiVision);
 
     if (shouldTryAi) {
-        try {
-            return await recognizeWithGeminiVision(strokes, apiKey);
-        } catch (aiErr) {
-            console.warn('AI Vision OCR non disponibile, fallback su Tesseract locale:', aiErr);
-            const localRes = await recognizeWithLocalVectorTesseract(strokes, onProgress);
+        if (!isOnline) {
+            const localRes = await recognizeWithLocalVectorTesseract(strokes, onProgress, outputMode);
             return {
                 ...localRes,
                 fallbackUsed: true,
-                fallbackReason: aiErr && aiErr.name === 'AbortError' ? 'Timeout AI Vision' : 'Fallback locale'
+                fallbackReason: 'Dispositivo offline'
+            };
+        }
+        try {
+            return await recognizeWithGeminiVision(strokes, {
+                apiKey,
+                contextTitle,
+                contextLobe,
+                outputMode
+            });
+        } catch (aiErr) {
+            console.warn('AI Vision OCR non disponibile, fallback su Tesseract locale:', aiErr);
+            const reason = aiErr?.userReason || aiErr?.message || 'Errore di rete';
+            const localRes = await recognizeWithLocalVectorTesseract(strokes, onProgress, outputMode);
+            return {
+                ...localRes,
+                fallbackUsed: true,
+                fallbackReason: reason
             };
         }
     }
 
-    return recognizeWithLocalVectorTesseract(strokes, onProgress);
+    return recognizeWithLocalVectorTesseract(strokes, onProgress, outputMode);
 }

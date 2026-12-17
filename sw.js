@@ -1,4 +1,6 @@
-const CACHE_NAME = 'thalam-vault-v19';
+const CACHE_NAME = 'thalam-vault-v20';
+const NETWORK_TIMEOUT_MS = 2500;
+
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -24,6 +26,73 @@ function isCacheableExternalRequest(url) {
   return false;
 }
 
+function isCoreSameOriginRequest(request, url) {
+  if (url.origin !== self.location.origin) return false;
+  if (request.mode === 'navigate') return true;
+  const p = url.pathname;
+  return (
+    p.endsWith('/') ||
+    p.endsWith('/index.html') ||
+    p.endsWith('/manifest.json') ||
+    p.includes('/css/') ||
+    p.includes('/js/')
+  );
+}
+
+async function fetchWithTimeout(request, timeoutMs, useNoCache = false) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const req = useNoCache && request.mode !== 'navigate'
+      ? new Request(request.url, { method: 'GET', cache: 'no-cache', credentials: request.credentials })
+      : request;
+    return await fetch(req, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function networkFirstWithTimeout(request) {
+  try {
+    const res = await fetchWithTimeout(request, NETWORK_TIMEOUT_MS, true);
+    if (res && res.status === 200 && (res.type === 'basic' || res.type === 'cors')) {
+      const copy = res.clone();
+      caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {});
+      return res;
+    }
+    const cached = await caches.match(request);
+    if (cached) return cached;
+    return res;
+  } catch {
+    const cached = await caches.match(request);
+    if (cached) return cached;
+    if (request.mode === 'navigate') {
+      const fallbackIndex = await caches.match('./index.html');
+      if (fallbackIndex) return fallbackIndex;
+    }
+    throw new Error('Offline e risorsa non in cache');
+  }
+}
+
+async function cacheFirstStrategy(request, isExternalCacheable) {
+  const cached = await caches.match(request);
+  if (cached) return cached;
+  try {
+    const res = await fetch(request);
+    const shouldCache = res && (
+      (res.status === 200 && (res.type === 'basic' || res.type === 'cors')) ||
+      (isExternalCacheable && res.type === 'opaque')
+    );
+    if (shouldCache) {
+      const copy = res.clone();
+      caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {});
+    }
+    return res;
+  } catch {
+    return cached;
+  }
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS_TO_CACHE))
@@ -35,9 +104,14 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
+    ).then(() => self.clients.claim())
   );
-  self.clients.claim();
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('fetch', (event) => {
@@ -47,22 +121,16 @@ self.addEventListener('fetch', (event) => {
   if (reqUrl.hostname === 'generativelanguage.googleapis.com') return;
 
   const isSameOrigin = reqUrl.origin === self.location.origin;
-  const isExternalCacheable = !isSameOrigin && isCacheableExternalRequest(reqUrl);
 
-  event.respondWith(
-    caches.match(event.request).then((cached) => {
-      if (cached) return cached;
-      return fetch(event.request).then((res) => {
-        const shouldCache = res && (
-          (res.status === 200 && (res.type === 'basic' || res.type === 'cors')) ||
-          (isExternalCacheable && res.type === 'opaque')
-        );
-        if (shouldCache && (isSameOrigin || isExternalCacheable)) {
-          const copy = res.clone();
-          caches.open(CACHE_NAME).then((c) => c.put(event.request, copy));
-        }
-        return res;
-      }).catch(() => cached);
-    })
-  );
+  // Core app assets same-origin: Network-First con timeout 2500ms -> fallback su Cache
+  if (isCoreSameOriginRequest(event.request, reqUrl)) {
+    event.respondWith(networkFirstWithTimeout(event.request));
+    return;
+  }
+
+  // Google Fonts & asset statici Tesseract: Cache-First
+  const isExternalCacheable = !isSameOrigin && isCacheableExternalRequest(reqUrl);
+  if (isSameOrigin || isExternalCacheable) {
+    event.respondWith(cacheFirstStrategy(event.request, isExternalCacheable));
+  }
 });

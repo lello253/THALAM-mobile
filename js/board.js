@@ -316,6 +316,7 @@ export function createBoardController({
     let ocrPendingContext = null;
     let ocrSelectedFontSize = 16;
     let ocrSelectedFontFamily = 'Plus Jakarta Sans';
+    let ocrSelectedOutputMode = 'text';
     let ocrBusy = false;
     let lastPreferredFontSize = 16;
     let suppressInlineBlur = false;
@@ -1828,18 +1829,25 @@ export function createBoardController({
         const confidence = ocrResult?.confidence || 0;
         const engine = ocrResult?.engine || 'local';
         const fallbackUsed = Boolean(ocrResult?.fallbackUsed);
+        const fallbackReason = ocrResult?.fallbackReason || 'errore connessione';
 
         ocrPendingContext = { ...context, engine, fallbackUsed };
         if (!preserveStyle) {
             ocrSelectedFontSize = lastPreferredFontSize;
             ocrSelectedFontFamily = 'Plus Jakarta Sans';
         }
+        if (ocrResult?.outputMode) {
+            ocrSelectedOutputMode = ocrResult.outputMode;
+        }
 
         const ta = document.getElementById('ocr-preview-textarea');
         const confEl = document.getElementById('ocr-confidence-badge');
         const engEl = document.getElementById('ocr-engine-badge');
         const switchBtn = document.getElementById('btn-ocr-switch-engine');
-        const ocrPrefs = (getAppState && getAppState().ocrPrefs) || {};
+        const fallbackBanner = document.getElementById('ocr-fallback-banner');
+        const ctxHint = document.getElementById('ocr-context-hint');
+        const appSt = (getAppState && getAppState()) || {};
+        const ocrPrefs = appSt.ocrPrefs || {};
         const hasApiKey = Boolean(ocrPrefs.geminiApiKey && ocrPrefs.geminiApiKey.trim());
 
         if (ta) {
@@ -1865,6 +1873,24 @@ export function createBoardController({
                     : 'NESSUN TESTO RILEVATO';
             }
         }
+        if (fallbackBanner) {
+            if (fallbackUsed) {
+                fallbackBanner.textContent = `AI Vision non raggiungibile (${fallbackReason}) → usato OCR Locale`;
+                fallbackBanner.classList.remove('hidden');
+            } else {
+                fallbackBanner.classList.add('hidden');
+                fallbackBanner.textContent = '';
+            }
+        }
+        if (ctxHint) {
+            const cTitle = appSt.activeBoardContext?.title || '';
+            const cLobe = appSt.activeBoardContext?.lobeLabel || '';
+            if (cTitle || cLobe) {
+                ctxHint.textContent = `Contesto: ${[cTitle, cLobe].filter(Boolean).join(' · ')}`;
+            } else {
+                ctxHint.textContent = '';
+            }
+        }
         if (switchBtn) {
             if (hasApiKey) {
                 switchBtn.classList.remove('hidden');
@@ -1878,6 +1904,9 @@ export function createBoardController({
             }
         }
 
+        ocrPreviewModal.querySelectorAll('[data-ocr-mode]').forEach((b) => {
+            b.classList.toggle('is-active', b.dataset.ocrMode === ocrSelectedOutputMode);
+        });
         ocrPreviewModal.querySelectorAll('.ocr-font-btn').forEach((b) => {
             b.classList.toggle('is-active', b.dataset.ocrFont === ocrSelectedFontFamily);
         });
@@ -1890,7 +1919,7 @@ export function createBoardController({
         }
     }
 
-    async function startLassoOcrConversion(forceEngine = 'auto', rerunContext = null) {
+    async function startLassoOcrConversion(forceEngine = 'auto', rerunContext = null, overrideMode = null) {
         if (ocrBusy) return;
 
         let selectedIndices;
@@ -1908,6 +1937,9 @@ export function createBoardController({
             bboxCopy = { ...state.lasso.bbox };
         }
 
+        const activeMode = overrideMode || ocrSelectedOutputMode || 'text';
+        ocrSelectedOutputMode = activeMode;
+
         ocrBusy = true;
         const ocrBtn = lassoActionBar ? lassoActionBar.querySelector('[data-lasso-action="ocr"]') : null;
         const switchBtn = document.getElementById('btn-ocr-switch-engine');
@@ -1917,9 +1949,12 @@ export function createBoardController({
         }
         if (switchBtn) switchBtn.disabled = true;
 
-        const ocrPrefs = (getAppState && getAppState().ocrPrefs) || {};
+        const appSt = (getAppState && getAppState()) || {};
+        const ocrPrefs = appSt.ocrPrefs || {};
         const apiKey = String(ocrPrefs.geminiApiKey || '').trim();
         const useAiVision = Boolean(ocrPrefs.useAiVision);
+        const contextTitle = appSt.activeBoardContext?.title || '';
+        const contextLobe = appSt.activeBoardContext?.lobeLabel || '';
         const willTryAi =
             forceEngine === 'ai-vision'
                 ? Boolean(apiKey)
@@ -1934,6 +1969,9 @@ export function createBoardController({
                 apiKey,
                 useAiVision,
                 forceEngine,
+                contextTitle,
+                contextLobe,
+                outputMode: activeMode,
                 onProgress: (m) => {
                     if (m.status === 'loading tesseract core' || m.status === 'loading language traineddata') {
                         if (onToast) onToast('Inizializzazione motore OCR locale...');
@@ -1996,9 +2034,23 @@ export function createBoardController({
             switchBtn.addEventListener('click', () => {
                 if (!ocrPendingContext || ocrBusy) return;
                 const target = switchBtn.dataset.targetEngine || 'local';
-                startLassoOcrConversion(target, ocrPendingContext);
+                startLassoOcrConversion(target, ocrPendingContext, ocrSelectedOutputMode);
             });
         }
+
+        ocrPreviewModal.querySelectorAll('[data-ocr-mode]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const nextMode = btn.dataset.ocrMode || 'text';
+                ocrSelectedOutputMode = nextMode;
+                ocrPreviewModal.querySelectorAll('[data-ocr-mode]').forEach((b) => {
+                    b.classList.toggle('is-active', b === btn);
+                });
+                if (ocrPendingContext && !ocrBusy) {
+                    const preferredEngine = ocrPendingContext.engine === 'ai-vision' ? 'ai-vision' : 'auto';
+                    startLassoOcrConversion(preferredEngine, ocrPendingContext, nextMode);
+                }
+            });
+        });
 
         if (ocrSizePresets) {
             renderFontSizePresetButtons(ocrSizePresets, 16, (sz) => {

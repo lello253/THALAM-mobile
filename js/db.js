@@ -168,6 +168,94 @@ export function formatLastBackupLabel(lastBackupTimestamp) {
     return `Ultimo backup: ${days} giorni fa (${dateStr})`;
 }
 
+export function formatBytes(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n < 0) return '—';
+    if (n < 1024) return `${Math.round(n)} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function getNeuronTimestampMs(n) {
+    const raw = n && (n.updatedAt || n.timestamp);
+    if (!raw) return 0;
+    const t = Date.parse(raw);
+    return Number.isFinite(t) ? t : 0;
+}
+
+function getNeuronContentFingerprint(n) {
+    return JSON.stringify({
+        title: n.title || '',
+        lobe: n.lobe || 'CORTEX_FRONTAL',
+        linked_neurons: n.linked_neurons || [],
+        strokes: n.strokes || [],
+        cards: n.cards || [],
+        images: n.images || []
+    });
+}
+
+/**
+ * Unisce le lavagne di un backup JSON con quelle locali senza mai eliminare dati esistenti:
+ * - aggiunge le lavagne mancanti
+ * - aggiorna quelle esistenti solo se la versione del backup è più recente
+ * - crea una copia "(Backup)" se locale è più recente o in conflitto con contenuto diverso
+ */
+export function mergeBackupNeurons(existingNeurons, backupNeurons) {
+    const localMap = new Map();
+    for (const loc of (existingNeurons || [])) {
+        if (loc && loc.id) localMap.set(loc.id, loc);
+    }
+
+    const toWrite = [];
+    let added = 0;
+    let updated = 0;
+    let conflicts = 0;
+    let unchanged = 0;
+
+    const nowTag = Date.now().toString(36);
+    const list = Array.isArray(backupNeurons) ? backupNeurons : [];
+
+    list.forEach((raw, idx) => {
+        if (!raw || !raw.id || !raw.title) return;
+        const existing = localMap.get(raw.id);
+        if (!existing) {
+            toWrite.push(raw);
+            localMap.set(raw.id, raw);
+            added++;
+            return;
+        }
+
+        if (getNeuronContentFingerprint(existing) === getNeuronContentFingerprint(raw)) {
+            unchanged++;
+            return;
+        }
+
+        const backupMs = getNeuronTimestampMs(raw);
+        const localMs = getNeuronTimestampMs(existing);
+
+        if (backupMs > localMs) {
+            toWrite.push(raw);
+            localMap.set(raw.id, raw);
+            updated++;
+        } else {
+            const copyId = `${raw.id}_bak_${nowTag}_${idx}`;
+            const baseTitle = String(raw.title).replace(/\s*\(Backup\)$/i, '');
+            const conflictCopy = {
+                ...raw,
+                id: copyId,
+                node_code: null,
+                title: `${baseTitle} (Backup)`
+            };
+            toWrite.push(conflictCopy);
+            localMap.set(copyId, conflictCopy);
+            conflicts++;
+        }
+    });
+
+    return { toWrite, added, updated, conflicts, unchanged };
+}
+
 // Database offline illimitato (schema ThalamVaultDB_v1 invariato e 100% retrocompatibile)
 export const ThalamDB = {
     db: null,
@@ -210,6 +298,14 @@ export const ThalamDB = {
         return new Promise((resolve, reject) => {
             const tx = this.db.transaction('neurons', 'readwrite');
             tx.objectStore('neurons').delete(id);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+        });
+    },
+    async clearNeurons() {
+        return new Promise((resolve, reject) => {
+            const tx = this.db.transaction('neurons', 'readwrite');
+            tx.objectStore('neurons').clear();
             tx.oncomplete = () => resolve();
             tx.onerror = () => reject(tx.error);
         });

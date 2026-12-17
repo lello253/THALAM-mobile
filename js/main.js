@@ -14,11 +14,14 @@ import {
     escapeHTML,
     getDaysSinceLastBackup,
     isBackupOverdue,
-    formatLastBackupLabel
+    formatLastBackupLabel,
+    formatBytes,
+    mergeBackupNeurons
 } from './db.js';
 import { createBrain3DEngine } from './brain3d.js';
 import { createBoardController } from './board.js';
 import { exportBoardToPDF } from './pdf-export.js';
+import { testGeminiApiKey } from './ocr-engine.js';
 
 const appState = {
     activeView: 'brain', // 'brain' | 'board'
@@ -41,6 +44,7 @@ const appState = {
     customPalette: [...DEFAULT_PALETTE],
     palette: { ...THEMES.aether },
     ocrPrefs: { geminiApiKey: '', useAiVision: false },
+    activeBoardContext: { title: '', lobeLabel: '' },
     searchHighlightNodeIds: new Set()
 };
 
@@ -50,6 +54,9 @@ let lastBackupTimestamp = null;
 let backupReminderDismissedThisSession = false;
 let saveTimer = null;
 let isRenamingInline = false;
+let pendingBackupImport = null;
+let swRegistration = null;
+let swReloading = false;
 
 let brainEngine = null;
 let boardCtrl = null;
@@ -423,7 +430,21 @@ function updateBackupReminderUI() {
     }
 }
 
-async function exportVaultBackup() {
+function updateActiveBoardContext(mem) {
+    if (!mem) {
+        appState.activeBoardContext = { title: '', lobeLabel: '' };
+        return;
+    }
+    const effLobe = getEffectiveLobe(mem);
+    const cfg = LOBE_CONFIG[effLobe];
+    const lobeLabel = cfg ? `${cfg.name} (${cfg.subtitle})` : getLobeDisplayLabel(effLobe);
+    appState.activeBoardContext = {
+        title: String(mem.title || '').replace(/_/g, ' ').trim(),
+        lobeLabel
+    };
+}
+
+function buildVaultBackupObject() {
     const payload = {
         app: 'THALAM_VAULT',
         exportedAt: new Date().toISOString(),
@@ -439,16 +460,13 @@ async function exportVaultBackup() {
         customPalette: appState.customPalette,
         neurons: backendNeurons
     };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `THALAM_backup_${new Date().toISOString().slice(0, 10)}.json`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    const jsonText = JSON.stringify(payload, null, 2);
+    const filename = `THALAM_backup_${new Date().toISOString().slice(0, 10)}.json`;
+    const blob = new Blob([jsonText], { type: 'application/json' });
+    return { filename, blob };
+}
 
+async function markBackupCompleted() {
     lastBackupTimestamp = Date.now();
     backupReminderDismissedThisSession = false;
     if (ThalamDB.db) {
@@ -457,18 +475,106 @@ async function exportVaultBackup() {
     updateBackupReminderUI();
     const lbl = document.getElementById('settings-last-backup-label');
     if (lbl) lbl.textContent = formatLastBackupLabel(lastBackupTimestamp);
+}
+
+function triggerBlobDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+async function exportVaultBackup() {
+    const { filename, blob } = buildVaultBackupObject();
+    triggerBlobDownload(blob, filename);
+    await markBackupCompleted();
     showToast('✓ Backup esportato in Download');
 }
 
-async function importVaultBackup(e) {
-    const file = e.target.files && e.target.files[0];
-    if (!file) return;
+async function shareVaultBackup() {
+    const { filename, blob } = buildVaultBackupObject();
     try {
-        const parsed = JSON.parse(await file.text());
-        const list = Array.isArray(parsed) ? parsed : (parsed.neurons || []);
-        for (const n of list) {
-            if (n.id && n.title) await ThalamDB.putNeuron(n);
+        const file = new File([blob], filename, { type: 'application/json' });
+        if (navigator.share && (!navigator.canShare || navigator.canShare({ files: [file] }))) {
+            await navigator.share({
+                title: 'THALAM Backup',
+                text: `Backup THALAM (${backendNeurons.length} lavagne)`,
+                files: [file]
+            });
+            await markBackupCompleted();
+            showToast('✓ Backup condiviso');
+            return;
         }
+    } catch (err) {
+        if (err && err.name === 'AbortError') return;
+    }
+    // Fallback automatico al download su browser desktop / senza Web Share API file
+    triggerBlobDownload(blob, filename);
+    await markBackupCompleted();
+    showToast('✓ Backup scaricato (condivisione non supportata su questo browser)');
+}
+
+function closeImportBackupModal() {
+    pendingBackupImport = null;
+    const modal = document.getElementById('import-backup-modal');
+    if (modal) modal.classList.add('hidden');
+}
+
+function openImportBackupModal(parsed, list, filename) {
+    pendingBackupImport = { parsed, list, filename };
+    const modal = document.getElementById('import-backup-modal');
+    const summaryEl = document.getElementById('import-backup-summary');
+    if (!modal || !summaryEl) return;
+
+    const existingIds = new Set(backendNeurons.map((n) => n.id));
+    let newCount = 0;
+    let existingCount = 0;
+    for (const n of list) {
+        if (!n || !n.id || !n.title) continue;
+        if (existingIds.has(n.id)) existingCount++;
+        else newCount++;
+    }
+
+    summaryEl.textContent =
+        `File "${filename}": ${newCount + existingCount} lavagne trovate (${newCount} nuove, ${existingCount} già presenti sul dispositivo).`;
+    modal.classList.remove('hidden');
+}
+
+async function executeBackupImport(mode) {
+    if (!pendingBackupImport) return;
+    const { parsed, list } = pendingBackupImport;
+    closeImportBackupModal();
+
+    try {
+        let toastMsg = '';
+        if (mode === 'replace') {
+            await ThalamDB.clearNeurons();
+            let count = 0;
+            for (const n of list) {
+                if (n && n.id && n.title) {
+                    await ThalamDB.putNeuron(n);
+                    count++;
+                }
+            }
+            toastMsg = `✓ Ripristinate ${count} lavagne`;
+        } else {
+            const merged = mergeBackupNeurons(backendNeurons, list);
+            for (const n of merged.toWrite) {
+                await ThalamDB.putNeuron(n);
+            }
+            const parts = [];
+            if (merged.added > 0) parts.push(`+${merged.added} nuove`);
+            if (merged.updated > 0) parts.push(`${merged.updated} aggiornate`);
+            if (merged.conflicts > 0) parts.push(`${merged.conflicts} copie conflitto`);
+            toastMsg = parts.length > 0
+                ? `✓ Backup unito: ${parts.join(', ')}`
+                : '✓ Nessuna nuova modifica da unire';
+        }
+
         if (parsed.lobeSubtitles) {
             LOBE_ORDER.forEach((k) => {
                 if (parsed.lobeSubtitles[k]) LOBE_CONFIG[k].subtitle = parsed.lobeSubtitles[k];
@@ -497,19 +603,144 @@ async function importVaultBackup(e) {
             }
             await persistBoardPrefs();
         }
+
         backendNeurons = await ThalamDB.getAllNeurons();
         rebuildSynapsesFromNeurons();
         syncConnectomeAndViews();
         updateBackupReminderUI();
         if (backendNeurons.length > 0) {
-            openExistingNeuron(backendNeurons[0], backendNeurons[0]._mappedNodeCode || 'NODE', false);
+            const targetMem = backendNeurons.find((n) => n.id === appState.activeNeuronId) || backendNeurons[0];
+            openExistingNeuron(targetMem, targetMem._mappedNodeCode || 'NODE', false);
         }
-        showToast(`✓ Importate ${list.length} lavagne`);
+        showToast(toastMsg);
+    } catch (err) {
+        console.error(err);
+        showToast('Errore durante il ripristino del backup');
+    }
+}
+
+async function importVaultBackup(e) {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    try {
+        const parsed = JSON.parse(await file.text());
+        const list = Array.isArray(parsed) ? parsed : (parsed.neurons || []);
+        if (!Array.isArray(list)) {
+            alert('File backup non valido.');
+            return;
+        }
+        openImportBackupModal(parsed, list, file.name);
     } catch {
         alert('File backup non valido.');
     } finally {
         e.target.value = '';
     }
+}
+
+// ----------------------------------------------------------------------------
+// AGGIORNAMENTI ZERO-WIPE & STATO MEMORIA PERSISTENTE
+// ----------------------------------------------------------------------------
+function showSwUpdateBanner() {
+    const banner = document.getElementById('sw-update-banner');
+    if (banner) banner.classList.remove('hidden');
+}
+
+function hideSwUpdateBanner() {
+    const banner = document.getElementById('sw-update-banner');
+    if (banner) banner.classList.add('hidden');
+}
+
+async function refreshStorageInfoUI() {
+    const badge = document.getElementById('storage-persist-badge');
+    const estLbl = document.getElementById('storage-estimate-label');
+
+    if (badge) {
+        if (navigator.storage && navigator.storage.persisted) {
+            try {
+                const isPersisted = await navigator.storage.persisted();
+                badge.textContent = isPersisted ? 'Protetta' : 'Standard';
+                badge.classList.toggle('is-protected', isPersisted);
+            } catch {
+                badge.textContent = 'Standard';
+                badge.classList.remove('is-protected');
+            }
+        } else {
+            badge.textContent = 'Standard';
+            badge.classList.remove('is-protected');
+        }
+    }
+
+    if (estLbl) {
+        if (navigator.storage && navigator.storage.estimate) {
+            try {
+                const est = await navigator.storage.estimate();
+                const used = formatBytes(est.usage || 0);
+                const quota = formatBytes(est.quota || 0);
+                estLbl.textContent = `${used} / ${quota}`;
+            } catch {
+                estLbl.textContent = 'Non disponibile';
+            }
+        } else {
+            estLbl.textContent = 'Non disponibile';
+        }
+    }
+}
+
+async function forceAppUpdateWithoutDataLoss() {
+    const btn = document.getElementById('btn-force-app-update');
+    if (btn) btn.disabled = true;
+    showToast('Aggiornamento cache app (dati al sicuro)...');
+
+    try {
+        // Cancella ESCLUSIVAMENTE Cache Storage (window.caches) — NON tocca mai IndexedDB
+        if ('caches' in window && window.caches) {
+            const cacheKeys = await window.caches.keys();
+            await Promise.all(cacheKeys.map((k) => window.caches.delete(k)));
+        }
+
+        if (swRegistration) {
+            await swRegistration.update().catch(() => {});
+            if (swRegistration.waiting) {
+                swRegistration.waiting.postMessage({ type: 'SKIP_WAITING' });
+            }
+        } else if ('serviceWorker' in navigator) {
+            const reg = await navigator.serviceWorker.getRegistration().catch(() => null);
+            if (reg) {
+                await reg.update().catch(() => {});
+                if (reg.waiting) reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+            }
+        }
+    } catch (err) {
+        console.warn('Errore durante il force update cache:', err);
+    } finally {
+        setTimeout(() => window.location.reload(), 250);
+    }
+}
+
+function registerServiceWorkerWithUpdates() {
+    if (!('serviceWorker' in navigator)) return;
+
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (swReloading) return;
+        swReloading = true;
+        window.location.reload();
+    });
+
+    navigator.serviceWorker.register('./sw.js').then((reg) => {
+        swRegistration = reg;
+        if (reg.waiting && navigator.serviceWorker.controller) {
+            showSwUpdateBanner();
+        }
+        reg.addEventListener('updatefound', () => {
+            const installing = reg.installing;
+            if (!installing) return;
+            installing.addEventListener('statechange', () => {
+                if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+                    showSwUpdateBanner();
+                }
+            });
+        });
+    }).catch(() => {});
 }
 
 // ----------------------------------------------------------------------------
@@ -1076,6 +1307,7 @@ async function moveMemoryToLobe(neuronId, newLobe) {
         if (dotEl) dotEl.style.background = lobeCfg ? lobeCfg.hex : 'var(--accent-primary)';
         const sel = document.getElementById('active-lobe-select');
         if (sel) sel.value = newLobe;
+        updateActiveBoardContext(backendNeurons[idx]);
     }
 
     syncConnectomeAndViews();
@@ -1138,6 +1370,7 @@ function openExistingNeuron(mem, nodeCode, openBoardView = true) {
 
     const lobeSel = document.getElementById('active-lobe-select');
     if (lobeSel && LOBE_ORDER.includes(mem.lobe)) lobeSel.value = mem.lobe;
+    updateActiveBoardContext(mem);
 
     renderAttachmentsBar();
     updateEdgeTabUI();
@@ -1889,6 +2122,7 @@ async function commitInlineRename() {
 
     mem.title = nextTitle;
     titleEl.textContent = nextTitle;
+    updateActiveBoardContext(mem);
     await ThalamDB.putNeuron(mem);
     syncConnectomeAndViews();
 }
@@ -1939,6 +2173,12 @@ function openSettingsModal() {
     if (ocrStatus) {
         ocrStatus.textContent = hasKey && appState.ocrPrefs.useAiVision ? 'AI Vision + Locale' : 'OCR Locale';
     }
+    const testResEl = document.getElementById('gemini-key-test-result');
+    if (testResEl) {
+        testResEl.classList.add('hidden');
+        testResEl.textContent = '';
+    }
+    refreshStorageInfoUI();
 
     document.getElementById('settings-modal').classList.remove('hidden');
 }
@@ -1979,6 +2219,8 @@ async function saveSettingsFromModal() {
 
     syncLobeSelectOptions();
     updateIsolatedLobeUI();
+    const activeMem = backendNeurons.find((n) => n.id === appState.activeNeuronId);
+    if (activeMem) updateActiveBoardContext(activeMem);
     renderArchiveList();
     if (appState.cortexOpen) renderCortexLanes();
     const searchPop = document.getElementById('search-results-popover');
@@ -2000,8 +2242,9 @@ function bindUIEvents() {
     document.getElementById('btn-cortex-back').addEventListener('click', () => toggleCortexView(false));
     document.getElementById('board-edge-tab').addEventListener('click', () => switchView('board'));
 
-    // Backup & Promemoria 7g
+    // Backup, Condivisione, Ripristino Sicuro & Banner Aggiornamento
     document.getElementById('btn-export-vault').addEventListener('click', exportVaultBackup);
+    document.getElementById('btn-share-vault').addEventListener('click', shareVaultBackup);
     document.getElementById('btn-backup-now').addEventListener('click', exportVaultBackup);
     document.getElementById('btn-dismiss-backup').addEventListener('click', (e) => {
         e.stopPropagation();
@@ -2009,6 +2252,27 @@ function bindUIEvents() {
         updateBackupReminderUI();
     });
     document.getElementById('vault-import-input').addEventListener('change', importVaultBackup);
+
+    document.getElementById('btn-import-merge').addEventListener('click', () => executeBackupImport('merge'));
+    document.getElementById('btn-import-replace').addEventListener('click', () => executeBackupImport('replace'));
+    document.getElementById('btn-import-cancel').addEventListener('click', closeImportBackupModal);
+    document.getElementById('btn-import-close').addEventListener('click', closeImportBackupModal);
+    document.getElementById('import-backup-modal').addEventListener('click', (e) => {
+        if (e.target === e.currentTarget) closeImportBackupModal();
+    });
+
+    document.getElementById('btn-sw-update-now').addEventListener('click', () => {
+        hideSwUpdateBanner();
+        if (swRegistration && swRegistration.waiting) {
+            swRegistration.waiting.postMessage({ type: 'SKIP_WAITING' });
+            setTimeout(() => {
+                if (!swReloading) window.location.reload();
+            }, 900);
+        } else {
+            window.location.reload();
+        }
+    });
+    document.getElementById('btn-sw-update-dismiss').addEventListener('click', hideSwUpdateBanner);
 
     // Badge Uscita Isolamento Ambiente
     document.getElementById('btn-exit-isolated-brain').addEventListener('click', () => setIsolatedLobe(null));
@@ -2215,15 +2479,46 @@ function bindUIEvents() {
         document.getElementById('set-snap-val').textContent = `${e.target.value} ms`;
     });
     document.getElementById('btn-settings-export').addEventListener('click', exportVaultBackup);
+    document.getElementById('btn-settings-share-backup').addEventListener('click', shareVaultBackup);
     document.getElementById('settings-import-input').addEventListener('change', importVaultBackup);
+    document.getElementById('btn-force-app-update').addEventListener('click', forceAppUpdateWithoutDataLoss);
+
     const geminiKeyInp = document.getElementById('set-gemini-api-key');
     const aiVisionToggle = document.getElementById('set-use-ai-vision');
     const toggleKeyBtn = document.getElementById('btn-toggle-gemini-key');
+    const testKeyBtn = document.getElementById('btn-test-gemini-key');
+    const testKeyRes = document.getElementById('gemini-key-test-result');
     if (toggleKeyBtn && geminiKeyInp) {
         toggleKeyBtn.addEventListener('click', () => {
             const isHidden = geminiKeyInp.type === 'password';
             geminiKeyInp.type = isHidden ? 'text' : 'password';
             toggleKeyBtn.textContent = isHidden ? 'Nascondi' : 'Mostra';
+        });
+    }
+    if (testKeyBtn && geminiKeyInp && testKeyRes) {
+        testKeyBtn.addEventListener('click', async () => {
+            const key = geminiKeyInp.value.trim();
+            testKeyBtn.disabled = true;
+            testKeyBtn.textContent = 'Verifica...';
+            testKeyRes.classList.remove('hidden', 'text-emerald-300', 'text-rose-300');
+            testKeyRes.classList.add('text-slate-300');
+            testKeyRes.textContent = 'Connessione a Gemini API in corso...';
+
+            const result = await testGeminiApiKey(key);
+            testKeyBtn.disabled = false;
+            testKeyBtn.textContent = 'Testa Chiave';
+            testKeyRes.classList.remove('text-slate-300');
+
+            if (result.ok) {
+                testKeyRes.classList.add('text-emerald-300');
+                testKeyRes.textContent = `✓ ${result.message}`;
+                if (aiVisionToggle && !aiVisionToggle.checked) {
+                    aiVisionToggle.checked = true;
+                }
+            } else {
+                testKeyRes.classList.add('text-rose-300');
+                testKeyRes.textContent = `✕ ${result.reason}`;
+            }
         });
     }
     if (aiVisionToggle) {
@@ -2310,6 +2605,7 @@ function bindUIEvents() {
             closeSearchPalette();
             closeBoardPopovers();
             closeSettingsModal();
+            closeImportBackupModal();
             toggleSynapsePicker(null, false);
             toggleArchiveDrawer(false);
             if (boardCtrl) {
@@ -2537,9 +2833,7 @@ async function bootstrap() {
         openExistingNeuron(initialMem, initialMem._mappedNodeCode || 'NODE', false);
     }
 
-    if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.register('./sw.js').catch(() => {});
-    }
+    registerServiceWorkerWithUpdates();
 }
 
 document.addEventListener('DOMContentLoaded', bootstrap);

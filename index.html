@@ -23,6 +23,16 @@
         Pronto
     </div>
 
+    <!-- Banner Discreto Nuova Versione App (Zero-Wipe) -->
+    <div id="sw-update-banner" class="hidden liquid-glass sw-update-banner" role="status" aria-live="polite">
+        <svg class="thalam-icon-sm accent-text" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3 14.5 8.5 20 11l-5.5 2.5L12 19l-2.5-5.5L4 11l5.5-2.5L12 3z"/>
+        </svg>
+        <span class="text-xs text-white font-medium">Nuova versione di THALAM pronta</span>
+        <button id="btn-sw-update-now" type="button" class="liquid-btn px-3 py-1 rounded-xl text-11 font-mono-code font-semibold cursor-pointer">Aggiorna ora</button>
+        <button id="btn-sw-update-dismiss" type="button" title="Chiudi avviso" aria-label="Chiudi avviso" class="text-11 text-slate-400 hover-white px-1 cursor-pointer">✕</button>
+    </div>
+
     <!-- ==========================================================================
          CONTENITORE DUAL-VIEW FULLSCREEN (100dvh, TRANSIZIONE FLUIDA TRANSLATEX)
          ========================================================================== -->
@@ -53,7 +63,13 @@
 
                         <div id="vault-backup-pill" class="liquid-glass header-pill rounded-2xl flex items-center gap-2 transition">
                             <span class="text-11 font-mono-code text-slate-400">VAULT:</span>
-                            <button id="btn-export-vault" type="button" title="Esporta tutte le lavagne in JSON" class="text-xs font-mono-code accent-text hover-bg px-1-5 py-0-5 rounded cursor-pointer">ESPORTA</button>
+                            <button id="btn-export-vault" type="button" title="Scarica tutte le lavagne in JSON" class="text-xs font-mono-code accent-text hover-bg px-1-5 py-0-5 rounded cursor-pointer">ESPORTA</button>
+                            <button id="btn-share-vault" type="button" title="Condividi backup JSON (Drive, Telegram, File)" aria-label="Condividi backup JSON" class="text-slate-300 hover-white hover-bg px-1 py-0-5 rounded cursor-pointer flex items-center">
+                                <svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                                    <circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/>
+                                    <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>
+                                </svg>
+                            </button>
                             <span style="color:rgba(255,255,255,0.15);">|</span>
                             <label title="Importa backup JSON" class="text-xs font-mono-code text-slate-300 hover-bg px-1-5 py-0-5 rounded cursor-pointer">
                                 IMPORTA
@@ -621,6 +637,18 @@
                 <button id="btn-close-ocr-modal" type="button" class="px-2-5 py-1 rounded-xl bg-glass-10 hover-bg text-xs font-mono-code text-slate-200 cursor-pointer flex-shrink-0">ESC ✕</button>
             </div>
 
+            <div id="ocr-fallback-banner" class="hidden ocr-fallback-banner text-11 font-mono-code"></div>
+
+            <!-- Modalità Output OCR (Testo / Schema / Formule) + Contesto -->
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="ocr-mode-group" role="group" aria-label="Modalità trascrizione OCR">
+                    <button type="button" data-ocr-mode="text" class="ocr-mode-pill is-active font-mono-code">Testo</button>
+                    <button type="button" data-ocr-mode="schema" class="ocr-mode-pill font-mono-code">Schema</button>
+                    <button type="button" data-ocr-mode="formulas" class="ocr-mode-pill font-mono-code">Formule</button>
+                </div>
+                <span id="ocr-context-hint" class="text-10 font-mono-code text-slate-400 truncate"></span>
+            </div>
+
             <textarea id="ocr-preview-textarea" rows="5" placeholder="Nessun testo riconosciuto: puoi scriverlo o correggerlo qui..."
                 class="ocr-textarea w-full rounded-2xl bg-glass-5 border-15 p-3-5 text-white focus-border select-text"></textarea>
 
@@ -736,11 +764,13 @@
                 <div class="p-3 rounded-2xl bg-glass-4 border-1 space-y-2-5">
                     <div>
                         <label for="set-gemini-api-key" class="block text-10 font-mono-code text-slate-300 mb-1">GEMINI API KEY (OPZIONALE — PER CORSIVO E FORMULE)</label>
-                        <div class="flex items-center gap-1-5">
+                        <div class="flex flex-wrap items-center gap-1-5">
                             <input type="password" id="set-gemini-api-key" autocomplete="off" spellcheck="false" placeholder="AIza..."
-                                class="flex-1 bg-dark-panel border-15 rounded-xl px-3 py-2 text-xs font-mono-code text-white focus-border select-text">
+                                class="flex-1 min-w-0 bg-dark-panel border-15 rounded-xl px-3 py-2 text-xs font-mono-code text-white focus-border select-text">
                             <button id="btn-toggle-gemini-key" type="button" title="Mostra o nascondi API key" class="px-2-5 py-2 rounded-xl bg-glass-8 hover-bg border-15 text-11 font-mono-code text-slate-300 cursor-pointer flex-shrink-0">Mostra</button>
+                            <button id="btn-test-gemini-key" type="button" title="Verifica subito connessione e validità della chiave" class="px-3 py-2 rounded-xl bg-sky-tint-15 hover-bg border-sky-40 text-11 font-mono-code text-sky-200 cursor-pointer flex-shrink-0">Testa Chiave</button>
                         </div>
+                        <p id="gemini-key-test-result" class="hidden text-11 font-mono-code mt-1-5"></p>
                         <p class="text-10 text-slate-400 mt-1">Resta salvata solo sul tuo dispositivo. Se vuota o offline, THALAM usa l'OCR locale.</p>
                     </div>
                     <label class="flex items-center justify-between gap-3 cursor-pointer pt-1">
@@ -759,6 +789,13 @@
                     <button id="btn-settings-export" type="button" class="px-3-5 py-2 rounded-xl bg-glass-8 hover-bg border-15 text-xs font-mono-code text-white cursor-pointer">
                         ↓ Scarica Backup Completo (.json)
                     </button>
+                    <button id="btn-settings-share-backup" type="button" class="px-3-5 py-2 rounded-xl bg-sky-tint-15 hover-bg border-sky-40 text-xs font-mono-code text-sky-200 cursor-pointer flex items-center gap-1-5">
+                        <svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/>
+                            <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>
+                        </svg>
+                        <span>Condividi Backup</span>
+                    </button>
                     <label class="px-3-5 py-2 rounded-xl bg-glass-8 hover-bg border-15 text-xs font-mono-code text-slate-200 cursor-pointer">
                         ↑ Ripristina da File (.json)
                         <input id="settings-import-input" type="file" accept=".json" class="hidden">
@@ -766,9 +803,60 @@
                 </div>
             </div>
 
+            <div class="space-y-2 pt-2 border-t-10">
+                <div class="flex items-center justify-between gap-2">
+                    <span class="text-11 font-mono-code uppercase tracking-wider text-slate-300 font-semibold">5. Sistema & Memoria Dati</span>
+                    <span id="storage-persist-badge" class="storage-status-badge font-mono-code">Verifica...</span>
+                </div>
+                <div class="p-3 rounded-2xl bg-glass-4 border-1 space-y-2-5">
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-11 font-mono-code">
+                        <span class="text-slate-300">Spazio locale stimato (IndexedDB + Cache)</span>
+                        <span id="storage-estimate-label" class="accent-text">Calcolo...</span>
+                    </div>
+                    <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <button id="btn-force-app-update" type="button" class="px-3-5 py-2 rounded-xl bg-glass-8 hover-bg border-20 text-xs font-mono-code text-white cursor-pointer flex items-center gap-2">
+                            <svg class="thalam-icon-sm accent-text" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>
+                            </svg>
+                            <span>Forza Aggiornamento App (Senza perdere i dati)</span>
+                        </button>
+                    </div>
+                    <p class="text-10 text-slate-400">Cancella solo la Cache Storage dell'interfaccia e scarica l'ultima versione. Il database IndexedDB (ThalamVaultDB_v1) non viene mai toccato.</p>
+                </div>
+            </div>
+
             <div class="flex items-center justify-end gap-2 pt-3 border-t-10">
                 <button id="btn-cancel-settings" type="button" class="px-4 py-2 rounded-xl bg-glass-6 hover-bg text-xs font-mono-code text-slate-300 cursor-pointer">Annulla</button>
                 <button id="btn-save-settings" type="button" class="liquid-btn px-5 py-2 rounded-xl text-xs font-semibold tracking-wider uppercase cursor-pointer">Salva Impostazioni</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==========================================================================
+         MODALE SCELTA RIPRISTINO BACKUP (UNISCI vs SOSTITUISCI TUTTO)
+         ========================================================================== -->
+    <div id="import-backup-modal" class="hidden fixed inset-0 z-50 bg-black-75 flex items-center justify-center p-4">
+        <div class="liquid-glass w-full max-w-xl rounded-3xl border-20 p-5 flex flex-col gap-3-5" style="background:rgba(8,11,19,0.98);max-width:460px;">
+            <div class="flex items-center justify-between border-b-10 pb-2-5">
+                <div>
+                    <span class="text-10 font-mono-code tracking-20 accent-text uppercase">RIPRISTINO BACKUP SICURO</span>
+                    <h3 class="text-sm font-bold text-white mt-0-5">Come vuoi importare il backup?</h3>
+                </div>
+                <button id="btn-import-close" type="button" class="px-2-5 py-1 rounded-xl bg-glass-10 hover-bg text-xs font-mono-code text-slate-200 cursor-pointer">✕</button>
+            </div>
+            <p id="import-backup-summary" class="text-xs text-slate-300 leading-relaxed"></p>
+            <div class="flex flex-col gap-2">
+                <button id="btn-import-merge" type="button" class="liquid-btn w-full text-left px-4 py-3 rounded-2xl cursor-pointer flex flex-col gap-0-5">
+                    <span class="text-xs font-semibold text-white">Unisci (Consigliato)</span>
+                    <span class="text-11 text-slate-200 opacity-75">Aggiunge le lavagne mancanti e aggiorna quelle più vecchie (o crea copia in caso di conflitto). Non cancella nulla sul dispositivo.</span>
+                </button>
+                <button id="btn-import-replace" type="button" class="w-full text-left px-4 py-3 rounded-2xl bg-rose-tint-15 hover-del border-rose-40 cursor-pointer flex flex-col gap-0-5 transition">
+                    <span class="text-xs font-semibold text-rose-200">Sostituisci tutto</span>
+                    <span class="text-11 text-rose-300 opacity-75">Ripristino completo: sostituisce tutte le lavagne attualmente presenti sul dispositivo con quelle del file.</span>
+                </button>
+            </div>
+            <div class="flex justify-end pt-1">
+                <button id="btn-import-cancel" type="button" class="px-3-5 py-1-5 rounded-xl bg-glass-6 hover-bg text-xs font-mono-code text-slate-300 cursor-pointer">Annulla</button>
             </div>
         </div>
     </div>

@@ -7,21 +7,25 @@ import { finalizeStrokeBounds, renderStrokeToContext } from './ink-engine.js';
 const TESSERACT_CDN_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
 const TESSDATA_BEST_PATH = 'https://tessdata.projectnaptha.com/4.0.0_best';
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
-const GEMINI_TIMEOUT_MS = 10000;
-const GEMINI_TEST_TIMEOUT_MS = 8000;
-const GEMINI_DISCOVERY_TIMEOUT_MS = 8000;
-const GEMINI_MAX_404_ATTEMPTS = 8;
+const GEMINI_DISCOVERY_TIMEOUT_MS = 12000;
+const GEMINI_TEST_TIMEOUT_MS = 15000;
+const GEMINI_OCR_TIMEOUT_MS = 25000;
+const GEMINI_TEST_MAX_ATTEMPTS = 2;
+const GEMINI_OCR_MAX_404_ATTEMPTS = 5;
 const GEMINI_EXCLUDED_MODEL_KEYWORDS = [
-    'embedding',
+    'thinking',
+    'tts',
+    'image',
     'imagen',
     'veo',
-    'tts',
     'audio',
     'lyria',
-    'aqa',
+    'embedding',
+    'gemma',
+    'learnlm',
     'robotics',
     'live',
-    'gemma'
+    'aqa'
 ];
 
 let scriptLoadPromise = null;
@@ -811,18 +815,122 @@ function markGeminiModelWorking(apiKey, modelId) {
     ];
 }
 
+function shouldDisableThinkingForModel(modelId) {
+    return String(modelId || '').toLowerCase().includes('2.5');
+}
+
+function buildGeminiGenerationConfig(baseConfig, modelId, allowThinkingConfig = true) {
+    const cfg = { ...baseConfig };
+    if (allowThinkingConfig && shouldDisableThinkingForModel(modelId)) {
+        cfg.thinkingConfig = { thinkingBudget: 0 };
+    }
+    return cfg;
+}
+
+function isThinkingConfigError(status, detail = '') {
+    if (status !== 400) return false;
+    const low = String(detail || '').toLowerCase();
+    return (
+        low.includes('thinkingconfig') ||
+        low.includes('thinking_config') ||
+        low.includes('thinkingbudget') ||
+        low.includes('thinking_budget') ||
+        low.includes('thinking')
+    );
+}
+
+function nowMs() {
+    return (typeof performance !== 'undefined' && typeof performance.now === 'function')
+        ? performance.now()
+        : Date.now();
+}
+
+async function postGeminiGenerateContent({
+    modelId,
+    apiKey,
+    contents,
+    baseGenerationConfig,
+    timeoutMs
+}) {
+    const url = buildGeminiGenerateContentUrl(modelId, apiKey);
+    const tryWithThinking = shouldDisableThinkingForModel(modelId);
+    const modes = tryWithThinking ? [true, false] : [false];
+
+    for (let idx = 0; idx < modes.length; idx++) {
+        const useThinkingConfig = modes[idx];
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        const startedAt = nowMs();
+
+        try {
+            const res = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: controller.signal,
+                body: JSON.stringify({
+                    contents,
+                    generationConfig: buildGeminiGenerationConfig(
+                        baseGenerationConfig,
+                        modelId,
+                        useThinkingConfig
+                    )
+                })
+            });
+
+            const elapsedMs = Math.max(1, Math.round(nowMs() - startedAt));
+            if (res.ok) {
+                return { ok: true, res, elapsedMs };
+            }
+
+            const errDetail = await readGeminiErrorMessage(res);
+            if (useThinkingConfig && isThinkingConfigError(res.status, errDetail)) {
+                continue;
+            }
+            return {
+                ok: false,
+                status: res.status,
+                errDetail,
+                reason: formatGeminiHttpError(res.status, errDetail),
+                elapsedMs
+            };
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    return {
+        ok: false,
+        status: 400,
+        errDetail: '',
+        reason: 'HTTP 400: Richiesta rifiutata da Gemini API',
+        elapsedMs: 1
+    };
+}
+
 function scoreGeminiModelCandidate(modelId) {
     const low = modelId.toLowerCase();
     const isGemini = low.startsWith('gemini') || low.includes('gemini') ? 1 : 0;
-    const isSpecialized = /(?:^|-)image(?:-|$)|thinking|customtools|computer-use|deep-research|learnlm|tuning/.test(low) ? 1 : 0;
+    const isUnstable = /(?:^|-)(?:preview|exp|alpha|beta)(?:-|$)/.test(low) || low.includes('preview') || low.includes('exp');
+    const isPro = /(?:^|-)pro(?:-|$)/.test(low) || low.includes('2.5-pro');
+    const isFlash = low.includes('flash');
+    const isLite = low.includes('lite');
+    const isSpecialized = /customtools|computer-use|deep-research|tuning/.test(low);
 
-    let familyRank = 0;
-    if (low.includes('flash') && !low.includes('lite')) {
-        familyRank = 3; // flash standard
-    } else if (low.includes('flash') && low.includes('lite')) {
-        familyRank = 2; // flash-lite
-    } else if (low.includes('pro')) {
-        familyRank = 1; // pro
+    // Priorità esplicita:
+    // 5: gemini-2.5-flash (stabile)
+    // 4: gemini-2.5-flash-lite (stabile)
+    // 3: gemini-2.0-flash (stabile)
+    // 2: altri gemini-*-flash stabili (versione decrescente)
+    // 1: preview / exp / pro / altri solo come ultimo ripiego
+    let tier = 1;
+    if (low === 'gemini-2.5-flash') {
+        tier = 5;
+    } else if (low === 'gemini-2.5-flash-lite') {
+        tier = 4;
+    } else if (low === 'gemini-2.0-flash') {
+        tier = 3;
+    } else if (isGemini && isFlash && !isUnstable && !isPro && !isSpecialized) {
+        tier = 2;
     }
 
     const verMatch = low.match(/gemini-(\d+(?:\.\d+)?)/);
@@ -833,16 +941,21 @@ function scoreGeminiModelCandidate(modelId) {
         versionNum = 0.5;
     }
 
-    let stabilityRank = 4;
-    if (low.includes('exp') || low.includes('alpha')) {
-        stabilityRank = 1;
-    } else if (low.includes('preview') || low.includes('beta')) {
-        stabilityRank = 2;
-    } else if (/-\d{3}$/.test(low) || low.includes('latest')) {
-        stabilityRank = 3;
+    // Sub-ordinamento all'interno di tier 2 e tier 1
+    let subRank = 0;
+    if (tier === 2) {
+        // Flash standard prima di flash-lite a parità di versione, base prima di -001/-latest
+        subRank = (isLite ? 0 : 10) + (/-\d{3}$/.test(low) || low.includes('latest') ? 0 : 2);
+    } else if (tier === 1) {
+        // Ultimo ripiego: flash preview prima di pro, pro prima di exp/specialized
+        if (isFlash && !isPro && !isSpecialized) subRank = isUnstable ? 4 : 5;
+        else if (isPro && !isUnstable && !isSpecialized) subRank = 3;
+        else if (isPro && !isSpecialized) subRank = 2;
+        else if (!isSpecialized) subRank = 1;
+        else subRank = 0;
     }
 
-    return { isGemini, isSpecialized, familyRank, versionNum, stabilityRank };
+    return { isGemini, tier, versionNum, subRank };
 }
 
 function filterAndSortGeminiVisionModels(models) {
@@ -867,18 +980,17 @@ function filterAndSortGeminiVisionModels(models) {
         const sb = scoreGeminiModelCandidate(b);
 
         if (sb.isGemini !== sa.isGemini) return sb.isGemini - sa.isGemini;
-        if (sa.isSpecialized !== sb.isSpecialized) return sa.isSpecialized - sb.isSpecialized;
-        if (sb.familyRank !== sa.familyRank) return sb.familyRank - sa.familyRank;
+        if (sb.tier !== sa.tier) return sb.tier - sa.tier;
         if (sb.versionNum !== sa.versionNum) return sb.versionNum - sa.versionNum;
-        if (sb.stabilityRank !== sa.stabilityRank) return sb.stabilityRank - sa.stabilityRank;
+        if (sb.subRank !== sa.subRank) return sb.subRank - sa.subRank;
         return b.localeCompare(a, undefined, { numeric: true });
     });
 }
 
 /**
  * Scopre dinamicamente i modelli Gemini Vision compatibili con `generateContent`
- * per l'API key fornita, ordinando per famiglia Flash più recente e mantenendo
- * una cache di sessione invalidata su cambio chiave o errore 404.
+ * per l'API key fornita, dando priorità netta ai modelli Flash stabili e veloci
+ * e mantenendo una cache di sessione invalidata su cambio chiave o errore 404.
  */
 export async function discoverBestVisionModel(apiKey, forceRefresh = false) {
     const cleanKey = String(apiKey || '').trim();
@@ -942,8 +1054,8 @@ export async function discoverBestVisionModel(apiKey, forceRefresh = false) {
         return [...candidates];
     } catch (err) {
         if (err && err.name === 'AbortError') {
-            const te = new Error('Timeout connessione (> 8s)');
-            te.userReason = 'Timeout connessione (> 8s)';
+            const te = new Error('Timeout scoperta modelli (> 12s)');
+            te.userReason = 'Timeout scoperta modelli (> 12s)';
             throw te;
         }
         throw err;
@@ -952,7 +1064,7 @@ export async function discoverBestVisionModel(apiKey, forceRefresh = false) {
     }
 }
 
-export async function testGeminiApiKey(apiKey) {
+export async function testGeminiApiKey(apiKey, { onStatus = null } = {}) {
     const cleanKey = String(apiKey || '').trim();
     if (!cleanKey) {
         return { ok: false, reason: 'Inserisci una Gemini API Key prima di testare.' };
@@ -961,54 +1073,59 @@ export async function testGeminiApiKey(apiKey) {
         return { ok: false, reason: 'Dispositivo offline' };
     }
 
+    if (typeof onStatus === 'function') {
+        onStatus('Ricerca modelli Gemini attivi...');
+    }
+
     let candidates;
     try {
         candidates = await discoverBestVisionModel(cleanKey, true);
     } catch (err) {
         const reason = err?.userReason || (err?.name === 'AbortError'
-            ? 'Timeout connessione (> 8s)'
+            ? 'Timeout scoperta modelli (> 12s)'
             : 'Errore di rete o connessione bloccata');
         return { ok: false, reason };
     }
 
-    const maxAttempts = Math.min(candidates.length, GEMINI_MAX_404_ATTEMPTS);
+    const maxAttempts = Math.min(candidates.length, GEMINI_TEST_MAX_ATTEMPTS);
     let last404Reason = '';
 
     for (let i = 0; i < maxAttempts; i++) {
         const modelId = candidates[i];
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), GEMINI_TEST_TIMEOUT_MS);
+        if (typeof onStatus === 'function') {
+            onStatus(`Test in corso su ${modelId}...`);
+        }
+
         try {
-            const res = await fetch(buildGeminiGenerateContentUrl(modelId, cleanKey), {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                signal: controller.signal,
-                body: JSON.stringify({
-                    contents: [{ parts: [{ text: 'OK' }] }],
-                    generationConfig: { maxOutputTokens: 4 }
-                })
+            const attempt = await postGeminiGenerateContent({
+                modelId,
+                apiKey: cleanKey,
+                contents: [{ parts: [{ text: 'OK' }] }],
+                baseGenerationConfig: { maxOutputTokens: 4 },
+                timeoutMs: GEMINI_TEST_TIMEOUT_MS
             });
 
-            if (res.ok) {
+            if (attempt.ok) {
                 markGeminiModelWorking(cleanKey, modelId);
-                return { ok: true, model: modelId, message: `Connessa (${modelId})` };
+                return {
+                    ok: true,
+                    model: modelId,
+                    latencyMs: attempt.elapsedMs,
+                    message: `Connessa (${modelId} · ${attempt.elapsedMs}ms)`
+                };
             }
 
-            const errDetail = await readGeminiErrorMessage(res);
-            const reason = formatGeminiHttpError(res.status, errDetail);
-            if (res.status === 404) {
+            if (attempt.status === 404) {
                 markGeminiModelFailed404(cleanKey, modelId);
-                last404Reason = reason;
+                last404Reason = attempt.reason;
                 continue;
             }
-            return { ok: false, reason };
+            return { ok: false, reason: attempt.reason };
         } catch (err) {
             if (err && err.name === 'AbortError') {
-                return { ok: false, reason: 'Timeout connessione (> 8s)' };
+                return { ok: false, reason: `Timeout su ${modelId} (> 15s)` };
             }
             return { ok: false, reason: 'Errore di rete o connessione bloccata' };
-        } finally {
-            clearTimeout(timer);
         }
     }
 
@@ -1050,24 +1167,19 @@ async function recognizeWithGeminiVision(strokes, { apiKey, contextTitle = '', c
     const triedModels = new Set();
     let last404Reason = '';
 
-    const requestBody = JSON.stringify({
-        contents: [{
-            parts: [
-                { text: promptText },
-                {
-                    inline_data: {
-                        mime_type: 'image/png',
-                        data: base64Data
-                    }
+    const contents = [{
+        parts: [
+            { text: promptText },
+            {
+                inline_data: {
+                    mime_type: 'image/png',
+                    data: base64Data
                 }
-            ]
-        }],
-        generationConfig: {
-            temperature: 0.1
-        }
-    });
+            }
+        ]
+    }];
 
-    while (triedModels.size < GEMINI_MAX_404_ATTEMPTS) {
+    while (triedModels.size < GEMINI_OCR_MAX_404_ATTEMPTS) {
         const nextModel = candidates.find((id) => !triedModels.has(id));
         if (!nextModel) {
             if (!refreshedAfter404) {
@@ -1080,33 +1192,30 @@ async function recognizeWithGeminiVision(strokes, { apiKey, contextTitle = '', c
         }
 
         triedModels.add(nextModel);
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
 
         try {
-            const res = await fetch(buildGeminiGenerateContentUrl(nextModel, cleanKey), {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                signal: controller.signal,
-                body: requestBody
+            const attempt = await postGeminiGenerateContent({
+                modelId: nextModel,
+                apiKey: cleanKey,
+                contents,
+                baseGenerationConfig: { temperature: 0.1 },
+                timeoutMs: GEMINI_OCR_TIMEOUT_MS
             });
 
-            if (!res.ok) {
-                const errDetail = await readGeminiErrorMessage(res);
-                const reason = formatGeminiHttpError(res.status, errDetail);
-                if (res.status === 404) {
+            if (!attempt.ok) {
+                if (attempt.status === 404) {
                     markGeminiModelFailed404(cleanKey, nextModel);
-                    last404Reason = reason;
+                    last404Reason = attempt.reason;
                     continue;
                 }
-                const e = new Error(reason);
-                e.status = res.status;
-                e.userReason = reason;
+                const e = new Error(attempt.reason);
+                e.status = attempt.status;
+                e.userReason = attempt.reason;
                 throw e;
             }
 
             markGeminiModelWorking(cleanKey, nextModel);
-            const payload = await res.json();
+            const payload = await attempt.res.json();
             const parts = payload?.candidates?.[0]?.content?.parts || [];
             const rawOut = parts.map((p) => p.text || '').join('').trim();
             const text = cleanAiVisionText(rawOut);
@@ -1120,13 +1229,11 @@ async function recognizeWithGeminiVision(strokes, { apiKey, contextTitle = '', c
             };
         } catch (err) {
             if (err && err.name === 'AbortError') {
-                const te = new Error('Timeout connessione (> 10s)');
-                te.userReason = 'Timeout connessione (> 10s)';
+                const te = new Error(`Timeout OCR su ${nextModel} (> 25s)`);
+                te.userReason = `Timeout OCR su ${nextModel} (> 25s)`;
                 throw te;
             }
             throw err;
-        } finally {
-            clearTimeout(timer);
         }
     }
 

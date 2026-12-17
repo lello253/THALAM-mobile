@@ -2517,18 +2517,20 @@ function bindUIEvents() {
             testKeyBtn.textContent = 'Verifica...';
             testKeyRes.classList.remove('hidden', 'text-emerald-300', 'text-rose-300');
             testKeyRes.classList.add('text-slate-300');
-            testKeyRes.textContent = 'Ricerca modello Gemini attivo e verifica chiave...';
+            testKeyRes.textContent = 'Ricerca modelli Gemini attivi...';
 
-            const result = await testGeminiApiKey(key);
+            const result = await testGeminiApiKey(key, {
+                onStatus: (statusText) => {
+                    testKeyRes.textContent = statusText;
+                }
+            });
             testKeyBtn.disabled = false;
             testKeyBtn.textContent = 'Testa Chiave';
             testKeyRes.classList.remove('text-slate-300');
 
             if (result.ok) {
                 testKeyRes.classList.add('text-emerald-300');
-                testKeyRes.textContent = result.model
-                    ? `✓ Connessa (${result.model})`
-                    : `✓ ${result.message}`;
+                testKeyRes.textContent = `✓ ${result.message}`;
                 if (aiVisionToggle && !aiVisionToggle.checked && !aiVisionToggle.dataset.userTouched) {
                     aiVisionToggle.checked = true;
                 }

@@ -2130,6 +2130,24 @@ async function commitInlineRename() {
 // ----------------------------------------------------------------------------
 // MODALE IMPOSTAZIONI
 // ----------------------------------------------------------------------------
+function updateSettingsOcrStatusBadge() {
+    const ocrStatus = document.getElementById('settings-ocr-status');
+    const apiKeyInp = document.getElementById('set-gemini-api-key');
+    const aiToggle = document.getElementById('set-use-ai-vision');
+    if (!ocrStatus) return;
+    const hasKey = Boolean(apiKeyInp && apiKeyInp.value.trim());
+    const useAi = Boolean(aiToggle && aiToggle.checked);
+    if (hasKey && useAi) {
+        ocrStatus.textContent = 'AI Vision';
+        ocrStatus.classList.remove('text-slate-400');
+        ocrStatus.classList.add('text-emerald-300');
+    } else {
+        ocrStatus.textContent = 'OCR Locale';
+        ocrStatus.classList.remove('text-emerald-300');
+        ocrStatus.classList.add('text-slate-400');
+    }
+}
+
 function openSettingsModal() {
     const grid = document.getElementById('settings-lobes-grid');
     grid.innerHTML = LOBE_ORDER.map((k) => {
@@ -2159,8 +2177,6 @@ function openSettingsModal() {
     const apiKeyInp = document.getElementById('set-gemini-api-key');
     const aiToggle = document.getElementById('set-use-ai-vision');
     const toggleVisBtn = document.getElementById('btn-toggle-gemini-key');
-    const ocrStatus = document.getElementById('settings-ocr-status');
-    const hasKey = Boolean(appState.ocrPrefs.geminiApiKey && appState.ocrPrefs.geminiApiKey.trim());
     if (apiKeyInp) {
         apiKeyInp.type = 'password';
         apiKeyInp.value = appState.ocrPrefs.geminiApiKey || '';
@@ -2170,9 +2186,7 @@ function openSettingsModal() {
         aiToggle.checked = Boolean(appState.ocrPrefs.useAiVision);
         aiToggle.dataset.userTouched = '';
     }
-    if (ocrStatus) {
-        ocrStatus.textContent = hasKey && appState.ocrPrefs.useAiVision ? 'AI Vision + Locale' : 'OCR Locale';
-    }
+    updateSettingsOcrStatusBadge();
     const testResEl = document.getElementById('gemini-key-test-result');
     if (testResEl) {
         testResEl.classList.add('hidden');
@@ -2498,11 +2512,12 @@ function bindUIEvents() {
     if (testKeyBtn && geminiKeyInp && testKeyRes) {
         testKeyBtn.addEventListener('click', async () => {
             const key = geminiKeyInp.value.trim();
+            if (geminiKeyInp.value !== key) geminiKeyInp.value = key;
             testKeyBtn.disabled = true;
             testKeyBtn.textContent = 'Verifica...';
             testKeyRes.classList.remove('hidden', 'text-emerald-300', 'text-rose-300');
             testKeyRes.classList.add('text-slate-300');
-            testKeyRes.textContent = 'Connessione a Gemini API in corso...';
+            testKeyRes.textContent = 'Ricerca modello Gemini attivo e verifica chiave...';
 
             const result = await testGeminiApiKey(key);
             testKeyBtn.disabled = false;
@@ -2511,10 +2526,13 @@ function bindUIEvents() {
 
             if (result.ok) {
                 testKeyRes.classList.add('text-emerald-300');
-                testKeyRes.textContent = `✓ ${result.message}`;
-                if (aiVisionToggle && !aiVisionToggle.checked) {
+                testKeyRes.textContent = result.model
+                    ? `✓ Connessa (${result.model})`
+                    : `✓ ${result.message}`;
+                if (aiVisionToggle && !aiVisionToggle.checked && !aiVisionToggle.dataset.userTouched) {
                     aiVisionToggle.checked = true;
                 }
+                updateSettingsOcrStatusBadge();
             } else {
                 testKeyRes.classList.add('text-rose-300');
                 testKeyRes.textContent = `✕ ${result.reason}`;
@@ -2524,6 +2542,7 @@ function bindUIEvents() {
     if (aiVisionToggle) {
         aiVisionToggle.addEventListener('change', () => {
             aiVisionToggle.dataset.userTouched = '1';
+            updateSettingsOcrStatusBadge();
         });
     }
     if (geminiKeyInp && aiVisionToggle) {
@@ -2532,6 +2551,7 @@ function bindUIEvents() {
             if (val && !aiVisionToggle.checked && !aiVisionToggle.dataset.userTouched) {
                 aiVisionToggle.checked = true;
             }
+            updateSettingsOcrStatusBadge();
         });
     }
 

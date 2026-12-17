@@ -199,7 +199,8 @@ export function createBoardController({
     onToolChange,
     onColorChange,
     onPaletteChange,
-    onOpenWikiLink
+    onOpenWikiLink,
+    onOcrModelResolved
 }) {
     const infCtx = infCanvas.getContext('2d', { alpha: true });
     // Contesto 2D standard (senza desynchronized) per evitare micro-scatti di compositing su Chrome Android
@@ -1866,7 +1867,8 @@ export function createBoardController({
                     ? `FALLBACK LOCALE · ${Math.max(1, confidence)}%`
                     : 'FALLBACK LOCALE · NESSUN TESTO';
             } else if (engine === 'ai-vision') {
-                confEl.textContent = recognizedText ? 'GEMINI 2.5 FLASH' : 'NESSUN TESTO RILEVATO';
+                const modelLabel = ocrResult?.model ? String(ocrResult.model).toUpperCase() : 'GEMINI VISION';
+                confEl.textContent = recognizedText ? modelLabel : 'NESSUN TESTO RILEVATO';
             } else {
                 confEl.textContent = recognizedText
                     ? `AFFIDABILITÀ ${Math.max(1, confidence)}%`
@@ -1952,6 +1954,7 @@ export function createBoardController({
         const appSt = (getAppState && getAppState()) || {};
         const ocrPrefs = appSt.ocrPrefs || {};
         const apiKey = String(ocrPrefs.geminiApiKey || '').trim();
+        const modelId = String(ocrPrefs.modelId || '').trim();
         const useAiVision = Boolean(ocrPrefs.useAiVision);
         const contextTitle = appSt.activeBoardContext?.title || '';
         const contextLobe = appSt.activeBoardContext?.lobeLabel || '';
@@ -1967,11 +1970,13 @@ export function createBoardController({
         try {
             const result = await recognizeHandwriting(selectedStrokes, {
                 apiKey,
+                modelId,
                 useAiVision,
                 forceEngine,
                 contextTitle,
                 contextLobe,
                 outputMode: activeMode,
+                onModelResolved: onOcrModelResolved,
                 onProgress: (m) => {
                     if (m.status === 'loading tesseract core' || m.status === 'loading language traineddata') {
                         if (onToast) onToast('Inizializzazione motore OCR locale...');

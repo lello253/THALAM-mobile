@@ -10,8 +10,7 @@ const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 const GEMINI_DISCOVERY_TIMEOUT_MS = 12000;
 const GEMINI_TEST_TIMEOUT_MS = 15000;
 const GEMINI_OCR_TIMEOUT_MS = 25000;
-const GEMINI_TEST_MAX_ATTEMPTS = 2;
-const GEMINI_OCR_MAX_404_ATTEMPTS = 5;
+const GEMINI_MAX_FALLBACK_CANDIDATES = 5;
 const GEMINI_EXCLUDED_MODEL_KEYWORDS = [
     'thinking',
     'tts',
@@ -370,6 +369,183 @@ export function deskewLineStrokes(line) {
 }
 
 /**
+ * Deslant vettoriale: stima l'inclinazione prevalente degli steli delle lettere
+ * e applica un raddrizzamento orizzontale (shear) tra -28° e +28°.
+ */
+export function deslantLineStrokes(strokes) {
+    if (!Array.isArray(strokes) || strokes.length === 0) return [];
+
+    let sumY = 0;
+    let countY = 0;
+    const samples = [];
+
+    for (const s of strokes) {
+        const pts = s.points || [];
+        for (let i = 0; i < pts.length; i++) {
+            sumY += pts[i].y;
+            countY++;
+            if (i > 0) {
+                const dx = pts[i].x - pts[i - 1].x;
+                const dy = pts[i].y - pts[i - 1].y;
+                const absDy = Math.abs(dy);
+                const absDx = Math.abs(dx);
+                if (absDy < 1.5 || absDx > absDy * 0.78) continue;
+
+                // Vettore orientato sempre verso l'alto (upDy > 0):
+                // angolo positivo = corsivo inclinato a destra, negativo = inclinato a sinistra
+                const upDx = dy > 0 ? -dx : dx;
+                const upDy = absDy;
+                const angleRad = Math.atan2(upDx, upDy);
+                const angleDeg = (angleRad * 180) / Math.PI;
+                if (Math.abs(angleDeg) <= 34) {
+                    const weight = Math.hypot(dx, dy);
+                    samples.push({ angleRad, weight });
+                }
+            }
+        }
+    }
+
+    if (countY === 0 || samples.length < 3) return strokes;
+
+    // Mediana pesata degli angoli degli steli (robusta contro anelli e tratti curvi)
+    samples.sort((a, b) => a.angleRad - b.angleRad);
+    let totalW = 0;
+    for (const sm of samples) totalW += sm.weight;
+    if (totalW <= 0) return strokes;
+
+    let accW = 0;
+    let medianAngleRad = 0;
+    const halfW = totalW * 0.5;
+    for (const sm of samples) {
+        accW += sm.weight;
+        if (accW >= halfW) {
+            medianAngleRad = sm.angleRad;
+            break;
+        }
+    }
+
+    const medianDeg = (medianAngleRad * 180) / Math.PI;
+    if (Math.abs(medianDeg) < 3) return strokes;
+
+    const clampedDeg = Math.max(-28, Math.min(28, medianDeg));
+    const clampedRad = (clampedDeg * Math.PI) / 180;
+    const shear = Math.tan(clampedRad);
+    const meanY = sumY / countY;
+
+    return strokes.map((s) => ({
+        ...s,
+        points: (s.points || []).map((p) => ({
+            ...p,
+            x: p.x + (p.y - meanY) * shear
+        }))
+    }));
+}
+
+/**
+ * Raggruppa i tratti della riga in cluster orizzontali ed espande leggermente
+ * i gap tra parole (+18%) per evitare parole fuse in Tesseract offline.
+ * Restituisce anche i cluster di parole per abilitare il pass PSM 8 mirato.
+ */
+export function expandLineWordGaps(strokes, expansionRatio = 0.18) {
+    if (!Array.isArray(strokes) || strokes.length === 0) {
+        return { strokes: [], wordClusters: [], hasClearWordGaps: false };
+    }
+
+    const metrics = strokes
+        .map(computeStrokeMetrics)
+        .filter((m) => m.stroke && m.stroke.points && m.stroke.points.length > 0)
+        .sort((a, b) => a.minX - b.minX || a.cx - b.cx);
+
+    if (metrics.length <= 1) {
+        return {
+            strokes,
+            wordClusters: metrics.length === 1 ? [strokes] : [],
+            hasClearWordGaps: false
+        };
+    }
+
+    const heights = metrics.map((m) => m.h).filter((h) => h > 2);
+    const medianH = Math.max(10, computeMedian(heights.length ? heights : [24]));
+
+    // 1. Unisci tratti sovrapposti o molto vicini in cluster di lettere/gruppi
+    const letterClusters = [];
+    for (const m of metrics) {
+        const prev = letterClusters[letterClusters.length - 1];
+        if (prev && m.minX <= prev.maxX + medianH * 0.08) {
+            prev.items.push(m);
+            prev.maxX = Math.max(prev.maxX, m.maxX);
+            prev.minX = Math.min(prev.minX, m.minX);
+        } else {
+            letterClusters.push({ minX: m.minX, maxX: m.maxX, items: [m] });
+        }
+    }
+
+    if (letterClusters.length <= 1) {
+        return {
+            strokes,
+            wordClusters: [strokes],
+            hasClearWordGaps: false
+        };
+    }
+
+    const gaps = [];
+    for (let i = 1; i < letterClusters.length; i++) {
+        gaps.push(Math.max(0, letterClusters[i].minX - letterClusters[i - 1].maxX));
+    }
+
+    const positiveGaps = gaps.filter((g) => g > 1);
+    const sortedGaps = [...positiveGaps].sort((a, b) => a - b);
+    const smallGapRef = sortedGaps.length > 0
+        ? sortedGaps[Math.floor(sortedGaps.length * 0.35)]
+        : medianH * 0.14;
+    const wordGapThreshold = Math.max(medianH * 0.34, smallGapRef * 2.0, 6);
+
+    // 2. Costruisci parole e applica espansione +18% sui gap inter-parola
+    const wordClusters = [];
+    const expandedStrokes = [];
+    let currentWord = [];
+    let cumulativeShift = 0;
+    let wordGapCount = 0;
+
+    for (let i = 0; i < letterClusters.length; i++) {
+        if (i > 0) {
+            const gap = gaps[i - 1];
+            if (gap >= wordGapThreshold) {
+                wordGapCount++;
+                cumulativeShift += Math.max(gap * expansionRatio, medianH * expansionRatio);
+                if (currentWord.length > 0) {
+                    wordClusters.push(currentWord);
+                    currentWord = [];
+                }
+            }
+        }
+
+        for (const it of letterClusters[i].items) {
+            const shiftedStroke = cumulativeShift > 0
+                ? {
+                    ...it.stroke,
+                    points: (it.stroke.points || []).map((p) => ({
+                        ...p,
+                        x: p.x + cumulativeShift
+                    }))
+                }
+                : it.stroke;
+            expandedStrokes.push(shiftedStroke);
+            currentWord.push(shiftedStroke);
+        }
+    }
+    if (currentWord.length > 0) {
+        wordClusters.push(currentWord);
+    }
+
+    return {
+        strokes: expandedStrokes,
+        wordClusters,
+        hasClearWordGaps: wordGapCount > 0 && wordClusters.length >= 2
+    };
+}
+
+/**
  * Soglia adattiva Otsu con rampa morbida per preservare anti-aliasing leggero
  * evitando la chiusura degli occhielli di lettere strette (e, a, o, m).
  */
@@ -432,10 +608,10 @@ function applyAdaptiveOtsuSoftThreshold(ctx, width, height) {
 /**
  * Rasterizza una singola riga vettoriale:
  * - altezza target 84px, padding 56px orizzontale / 48px verticale
- * - spessore adattivo alla densità (3.8px–5.0px) per non chiudere e/a/o/m
+ * - spessore adattivo alla densità (3.8px–5.0px) oppure fisso (es. 3.0px per pass fine)
  * - soglia adattiva Otsu morbida.
  */
-export function rasterizeLineForOCR(lineStrokes) {
+export function rasterizeLineForOCR(lineStrokes, { strokePx = null } = {}) {
     if (!Array.isArray(lineStrokes) || lineStrokes.length === 0) return null;
 
     let minX = Infinity;
@@ -492,7 +668,9 @@ export function rasterizeLineForOCR(lineStrokes) {
     const scaledW = Math.max(1, rawW * scale);
     const densityRatio = scaledLen / scaledW; // tipicamente 2.5 (rado) .. 9+ (fitto/corsivo stretto)
     const densityT = Math.max(0, Math.min(1, (densityRatio - 2.5) / 6.0));
-    const targetRasterStrokePx = 5.0 - densityT * 1.2; // [3.8px .. 5.0px]
+    const targetRasterStrokePx = (typeof strokePx === 'number' && Number.isFinite(strokePx) && strokePx > 0)
+        ? strokePx
+        : (5.0 - densityT * 1.2); // [3.8px .. 5.0px]
     const uniformWorldSize = targetRasterStrokePx / scale;
 
     for (const s of lineStrokes) {
@@ -518,8 +696,9 @@ export function rasterizeLineForOCR(lineStrokes) {
 
 /**
  * Rasterizza l'intera selezione ad alta risoluzione per AI Vision:
- * - maxSide 1600px, sfondo bianco puro #ffffff, padding 56px
- * - include gli evidenziatori in giallo chiaro semitrasparente rgba(253, 224, 71, 0.35) sotto l'inchiostro #0f172a
+ * - maxSide 1600px, sfondo bianco puro #ffffff, padding 64px
+ * - preserva geometria naturale anti-aliased (#0f172a, senza binarizzazione aggressiva)
+ * - evidenziazioni sotto l'inchiostro in giallo tenue rgba(253, 224, 71, 0.28)
  */
 export function rasterizeStrokesForOCR(strokes, { inkColor = '#0f172a', includeHighlighters = true, binarize = false } = {}) {
     if (!Array.isArray(strokes) || strokes.length === 0) return null;
@@ -548,7 +727,7 @@ export function rasterizeStrokesForOCR(strokes, { inkColor = '#0f172a', includeH
     const maxDim = Math.max(rawW, rawH);
 
     const maxSide = 1600;
-    const padding = 56;
+    const padding = 64;
     const maxInner = maxSide - padding * 2;
     let scale = 2.8;
     if (maxDim < 220) {
@@ -574,12 +753,12 @@ export function rasterizeStrokesForOCR(strokes, { inkColor = '#0f172a', includeH
         y: (wy - minY) * scale + padding
     });
 
-    // 1. Evidenziatori in giallo chiaro semitrasparente sotto il testo (se abilitati)
+    // 1. Evidenziatori in giallo molto tenue sotto l'inchiostro (se abilitati)
     for (const s of hlStrokes) {
         const pts = s.points;
         if (!pts || pts.length === 0) continue;
         ctx.save();
-        ctx.strokeStyle = 'rgba(253, 224, 71, 0.35)';
+        ctx.strokeStyle = 'rgba(253, 224, 71, 0.28)';
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
         ctx.lineWidth = Math.max(10, (s.size || 3.2) * 3.2 * scale);
@@ -701,30 +880,34 @@ export function buildGeminiOcrPrompt({ contextTitle = '', contextLobe = '', outp
     const cleanTitle = String(contextTitle || '').replace(/_/g, ' ').trim();
     const cleanLobe = String(contextLobe || '').trim();
 
+    const baseRole =
+        "L'immagine contiene appunti scritti a mano in italiano (anche in corsivo veloce, calligrafia personale irregolare o con abbreviazioni). " +
+        'Se alcune parole sono evidenziate in giallo tenue sotto il tratto, trascrivile normalmente nel loro contesto.';
+
     let modeInstruction;
     if (outputMode === 'schema') {
         modeInstruction =
-            "Trascrivi gli appunti schematici scritti a mano nell'immagine (lingua principale italiano) " +
-            'conservando fedelmente la struttura: usa punti elenco "• ", rientri con spazi e frecce "→" dove sono presenti collegamenti o relazioni. ' +
-            'Se alcune parole sono evidenziate in giallo, trascrivile normalmente nel loro contesto. Non aggiungere commenti, virgolette o markdown extra.';
+            'Modalità Schema: trascrivi conservando fedelmente gerarchie, struttura, elenchi puntati ("• "), rientri con spazi e frecce ("→") dove sono presenti collegamenti o relazioni.';
     } else if (outputMode === 'formulas') {
         modeInstruction =
-            "Trascrivi fedelmente appunti, simboli ed equazioni scritti a mano nell'immagine (lingua principale italiano), " +
-            'usando simboli matematici Unicode puliti e leggibili (α, β, γ, Δ, π, Ω, ≤, ≥, ≠, →, ∑, √, ², ³, ∞, ±, ×, ÷) ' +
-            'senza blocchi LaTeX, virgolette o spiegazioni extra.';
+            'Modalità Formule: preserva equazioni, espressioni, pedici/apici e simboli matematici Unicode puliti e leggibili (α, β, γ, Δ, π, Ω, ≤, ≥, ≠, →, ∑, √, ², ³, ∞, ±, ×, ÷) senza usare blocchi LaTeX.';
     } else {
         modeInstruction =
-            "Trascrivi fedelmente in testo semplice e paragrafi puliti solo ciò che è scritto a mano nell'immagine (lingua principale italiano). " +
-            'Mantieni gli a capo logici. Non aggiungere spiegazioni, virgolette o markdown extra.';
+            'Modalità Testo: esegui una trascrizione fedele e naturale in italiano corretto, rispettando gli a capo logici e i paragrafi.';
     }
 
+    let contextInstruction = '';
     if (cleanTitle || cleanLobe) {
         const ctxParts = [];
         if (cleanTitle) ctxParts.push(`titolo lavagna "${cleanTitle}"`);
-        if (cleanLobe) ctxParts.push(`area/materia "${cleanLobe}"`);
-        return `${modeInstruction} Contesto semantico per disambiguare termini tecnici o sigle: ${ctxParts.join(', ')}.`;
+        if (cleanLobe) ctxParts.push(`materia/area "${cleanLobe}"`);
+        contextInstruction = ` Usa questo contesto solo per decifrare parole poco leggibili, termini tecnici o sigle: ${ctxParts.join(', ')}.`;
     }
-    return modeInstruction;
+
+    const strictRule =
+        ' Regola rigorosa: restituisci SOLO il testo trascritto, senza commenti introduttivi, senza spiegazioni, senza virgolette extra, senza blocchi markdown ``` e senza inventare parole assenti.';
+
+    return `${baseRole} ${modeInstruction}${contextInstruction}${strictRule}`;
 }
 
 function sanitizeGeminiModelId(rawName) {
@@ -816,7 +999,10 @@ function markGeminiModelWorking(apiKey, modelId) {
 }
 
 function shouldDisableThinkingForModel(modelId) {
-    return String(modelId || '').toLowerCase().includes('2.5');
+    const low = String(modelId || '').toLowerCase();
+    // Invia thinkingConfig solo su gemini-2.5-flash standard (dove il thinking è attivo di default);
+    // evita di inviarlo sui modelli 3.x / 2.0 / flash-lite dove non è necessario.
+    return low.includes('2.5-flash') && !low.includes('lite');
 }
 
 function buildGeminiGenerationConfig(baseConfig, modelId, allowThinkingConfig = true) {
@@ -837,6 +1023,10 @@ function isThinkingConfigError(status, detail = '') {
         low.includes('thinking_budget') ||
         low.includes('thinking')
     );
+}
+
+function isRetryableCandidateStatus(status) {
+    return status === 404 || status === 403 || status === 429;
 }
 
 function nowMs() {
@@ -907,55 +1097,36 @@ async function postGeminiGenerateContent({
     };
 }
 
+function extractGeminiVersionNumber(modelId) {
+    const low = String(modelId || '').toLowerCase();
+    const match = low.match(/gemini-(\d+(?:\.\d+)?)/);
+    if (match) return parseFloat(match[1]) || 0;
+    if (low.includes('latest')) return 0.5;
+    return 0;
+}
+
 function scoreGeminiModelCandidate(modelId) {
     const low = modelId.toLowerCase();
     const isGemini = low.startsWith('gemini') || low.includes('gemini') ? 1 : 0;
+    const isSpecialized = /customtools|computer-use|deep-research|tuning/.test(low) ? 1 : 0;
+    const versionNum = extractGeminiVersionNumber(low);
     const isUnstable = /(?:^|-)(?:preview|exp|alpha|beta)(?:-|$)/.test(low) || low.includes('preview') || low.includes('exp');
-    const isPro = /(?:^|-)pro(?:-|$)/.test(low) || low.includes('2.5-pro');
-    const isFlash = low.includes('flash');
-    const isLite = low.includes('lite');
-    const isSpecialized = /customtools|computer-use|deep-research|tuning/.test(low);
+    const isStable = isUnstable ? 0 : 1;
 
-    // Priorità esplicita:
-    // 5: gemini-2.5-flash (stabile)
-    // 4: gemini-2.5-flash-lite (stabile)
-    // 3: gemini-2.0-flash (stabile)
-    // 2: altri gemini-*-flash stabili (versione decrescente)
-    // 1: preview / exp / pro / altri solo come ultimo ripiego
-    let tier = 1;
-    if (low === 'gemini-2.5-flash') {
-        tier = 5;
-    } else if (low === 'gemini-2.5-flash-lite') {
-        tier = 4;
-    } else if (low === 'gemini-2.0-flash') {
-        tier = 3;
-    } else if (isGemini && isFlash && !isUnstable && !isPro && !isSpecialized) {
-        tier = 2;
+    // A parità di versione e stabilità: preferisci famiglia flash / flash-lite rispetto a pro
+    let familyRank = 0;
+    if (low.includes('flash') && !low.includes('lite')) {
+        familyRank = 3;
+    } else if (low.includes('flash') && low.includes('lite')) {
+        familyRank = 2;
+    } else if (/(?:^|-)pro(?:-|$)/.test(low)) {
+        familyRank = 1;
     }
 
-    const verMatch = low.match(/gemini-(\d+(?:\.\d+)?)/);
-    let versionNum = 0;
-    if (verMatch) {
-        versionNum = parseFloat(verMatch[1]) || 0;
-    } else if (low.includes('latest')) {
-        versionNum = 0.5;
-    }
+    // Nome base pulito (es. gemini-3.5-flash-lite) prima di revisioni numeriche (-001)
+    const isBaseAlias = (/-\d{3}$/.test(low) || low.includes('latest')) ? 0 : 1;
 
-    // Sub-ordinamento all'interno di tier 2 e tier 1
-    let subRank = 0;
-    if (tier === 2) {
-        // Flash standard prima di flash-lite a parità di versione, base prima di -001/-latest
-        subRank = (isLite ? 0 : 10) + (/-\d{3}$/.test(low) || low.includes('latest') ? 0 : 2);
-    } else if (tier === 1) {
-        // Ultimo ripiego: flash preview prima di pro, pro prima di exp/specialized
-        if (isFlash && !isPro && !isSpecialized) subRank = isUnstable ? 4 : 5;
-        else if (isPro && !isUnstable && !isSpecialized) subRank = 3;
-        else if (isPro && !isSpecialized) subRank = 2;
-        else if (!isSpecialized) subRank = 1;
-        else subRank = 0;
-    }
-
-    return { isGemini, tier, versionNum, subRank };
+    return { isGemini, isSpecialized, versionNum, isStable, familyRank, isBaseAlias };
 }
 
 function filterAndSortGeminiVisionModels(models) {
@@ -980,19 +1151,24 @@ function filterAndSortGeminiVisionModels(models) {
         const sb = scoreGeminiModelCandidate(b);
 
         if (sb.isGemini !== sa.isGemini) return sb.isGemini - sa.isGemini;
-        if (sb.tier !== sa.tier) return sb.tier - sa.tier;
+        if (sa.isSpecialized !== sb.isSpecialized) return sa.isSpecialized - sb.isSpecialized;
+        // 1. Versione numerica più alta prima (es. 3.5 > 3.0 > 2.5 > 2.0)
         if (sb.versionNum !== sa.versionNum) return sb.versionNum - sa.versionNum;
-        if (sb.subRank !== sa.subRank) return sb.subRank - sa.subRank;
+        // 2. A parità di versione: stabili prima di preview/exp
+        if (sb.isStable !== sa.isStable) return sb.isStable - sa.isStable;
+        // 3. A parità di versione e stabilità: flash / flash-lite prima di pro
+        if (sb.familyRank !== sa.familyRank) return sb.familyRank - sa.familyRank;
+        if (sb.isBaseAlias !== sa.isBaseAlias) return sb.isBaseAlias - sa.isBaseAlias;
         return b.localeCompare(a, undefined, { numeric: true });
     });
 }
 
 /**
  * Scopre dinamicamente i modelli Gemini Vision compatibili con `generateContent`
- * per l'API key fornita, dando priorità netta ai modelli Flash stabili e veloci
- * e mantenendo una cache di sessione invalidata su cambio chiave o errore 404.
+ * ordinati per versione numerica decrescente (3.5+ -> 3.0 -> 2.5...), preferendo
+ * a parità di versione i modelli stabili e la famiglia Flash/Flash-Lite.
  */
-export async function discoverBestVisionModel(apiKey, forceRefresh = false) {
+export async function discoverVisionModels(apiKey, forceRefresh = false) {
     const cleanKey = String(apiKey || '').trim();
     if (!cleanKey) {
         const e = new Error('Chiave API non configurata');
@@ -1064,7 +1240,9 @@ export async function discoverBestVisionModel(apiKey, forceRefresh = false) {
     }
 }
 
-export async function testGeminiApiKey(apiKey, { onStatus = null } = {}) {
+export const discoverBestVisionModel = discoverVisionModels;
+
+export async function testGeminiApiKey(apiKey, { preferredModelId = '', onStatus = null } = {}) {
     const cleanKey = String(apiKey || '').trim();
     if (!cleanKey) {
         return { ok: false, reason: 'Inserisci una Gemini API Key prima di testare.' };
@@ -1077,9 +1255,9 @@ export async function testGeminiApiKey(apiKey, { onStatus = null } = {}) {
         onStatus('Ricerca modelli Gemini attivi...');
     }
 
-    let candidates;
+    let discovered;
     try {
-        candidates = await discoverBestVisionModel(cleanKey, true);
+        discovered = await discoverVisionModels(cleanKey, true);
     } catch (err) {
         const reason = err?.userReason || (err?.name === 'AbortError'
             ? 'Timeout scoperta modelli (> 12s)'
@@ -1087,11 +1265,22 @@ export async function testGeminiApiKey(apiKey, { onStatus = null } = {}) {
         return { ok: false, reason };
     }
 
-    const maxAttempts = Math.min(candidates.length, GEMINI_TEST_MAX_ATTEMPTS);
-    let last404Reason = '';
+    const cleanPreferred = sanitizeGeminiModelId(preferredModelId);
+    const orderedCandidates = cleanPreferred
+        ? [cleanPreferred, ...discovered.filter((id) => id !== cleanPreferred)]
+        : [...discovered];
+
+    const selectableModels = discovered.filter((id) => {
+        const low = id.toLowerCase();
+        return low.includes('flash') || /(?:^|-)pro(?:-|$)/.test(low);
+    });
+    const exposedModels = selectableModels.length > 0 ? selectableModels : discovered;
+
+    const maxAttempts = Math.min(orderedCandidates.length, GEMINI_MAX_FALLBACK_CANDIDATES);
+    let lastFallbackReason = '';
 
     for (let i = 0; i < maxAttempts; i++) {
-        const modelId = candidates[i];
+        const modelId = orderedCandidates[i];
         if (typeof onStatus === 'function') {
             onStatus(`Test in corso su ${modelId}...`);
         }
@@ -1110,32 +1299,39 @@ export async function testGeminiApiKey(apiKey, { onStatus = null } = {}) {
                 return {
                     ok: true,
                     model: modelId,
+                    models: exposedModels,
                     latencyMs: attempt.elapsedMs,
-                    message: `Connessa (${modelId} · ${attempt.elapsedMs}ms)`
+                    message: `Connessa · ${modelId} (${attempt.elapsedMs}ms)`
                 };
             }
 
-            if (attempt.status === 404) {
-                markGeminiModelFailed404(cleanKey, modelId);
-                last404Reason = attempt.reason;
+            if (isRetryableCandidateStatus(attempt.status)) {
+                if (attempt.status === 404) {
+                    markGeminiModelFailed404(cleanKey, modelId);
+                }
+                lastFallbackReason = attempt.reason;
                 continue;
             }
-            return { ok: false, reason: attempt.reason };
+            return { ok: false, models: exposedModels, reason: attempt.reason };
         } catch (err) {
             if (err && err.name === 'AbortError') {
-                return { ok: false, reason: `Timeout su ${modelId} (> 15s)` };
+                return { ok: false, models: exposedModels, reason: `Timeout su ${modelId} (> 15s)` };
             }
-            return { ok: false, reason: 'Errore di rete o connessione bloccata' };
+            return { ok: false, models: exposedModels, reason: 'Errore di rete o connessione bloccata' };
         }
     }
 
     return {
         ok: false,
-        reason: last404Reason || 'HTTP 404: Nessun modello Gemini disponibile ha risposto'
+        models: exposedModels,
+        reason: lastFallbackReason || 'HTTP 404: Nessun modello Gemini disponibile ha risposto'
     };
 }
 
-async function recognizeWithGeminiVision(strokes, { apiKey, contextTitle = '', contextLobe = '', outputMode = 'text' }) {
+async function recognizeWithGeminiVision(
+    strokes,
+    { apiKey, modelId = '', contextTitle = '', contextLobe = '', outputMode = 'text', onModelResolved = null }
+) {
     const cleanKey = String(apiKey || '').trim();
     if (!cleanKey) {
         const e = new Error('Chiave API non configurata');
@@ -1161,12 +1357,6 @@ async function recognizeWithGeminiVision(strokes, { apiKey, contextTitle = '', c
     const base64Data = dataUrl.split(',')[1];
     const promptText = buildGeminiOcrPrompt({ contextTitle, contextLobe, outputMode });
 
-    const startedFromCache = geminiModelCache.apiKey === cleanKey && geminiModelCache.candidates.length > 0;
-    let candidates = await discoverBestVisionModel(cleanKey, false);
-    let refreshedAfter404 = !startedFromCache;
-    const triedModels = new Set();
-    let last404Reason = '';
-
     const contents = [{
         parts: [
             { text: promptText },
@@ -1179,13 +1369,34 @@ async function recognizeWithGeminiVision(strokes, { apiKey, contextTitle = '', c
         ]
     }];
 
-    while (triedModels.size < GEMINI_OCR_MAX_404_ATTEMPTS) {
+    const savedPreferredModel = sanitizeGeminiModelId(modelId);
+    let candidates = [];
+    let discoveredFresh = false;
+
+    if (savedPreferredModel) {
+        // Vai diretto sul modello salvato in ThalamDB senza rifare discovery
+        candidates = [savedPreferredModel];
+        if (geminiModelCache.apiKey === cleanKey && geminiModelCache.candidates.length > 0) {
+            for (const c of geminiModelCache.candidates) {
+                if (c !== savedPreferredModel) candidates.push(c);
+            }
+        }
+    } else {
+        const startedFromCache = geminiModelCache.apiKey === cleanKey && geminiModelCache.candidates.length > 0;
+        candidates = await discoverVisionModels(cleanKey, false);
+        discoveredFresh = !startedFromCache;
+    }
+
+    const triedModels = new Set();
+    let lastFallbackReason = '';
+
+    while (triedModels.size < GEMINI_MAX_FALLBACK_CANDIDATES) {
         const nextModel = candidates.find((id) => !triedModels.has(id));
         if (!nextModel) {
-            if (!refreshedAfter404) {
-                refreshedAfter404 = true;
+            if (!discoveredFresh) {
+                discoveredFresh = true;
                 resetGeminiModelCache(cleanKey);
-                candidates = await discoverBestVisionModel(cleanKey, true);
+                candidates = await discoverVisionModels(cleanKey, true);
                 continue;
             }
             break;
@@ -1203,9 +1414,11 @@ async function recognizeWithGeminiVision(strokes, { apiKey, contextTitle = '', c
             });
 
             if (!attempt.ok) {
-                if (attempt.status === 404) {
-                    markGeminiModelFailed404(cleanKey, nextModel);
-                    last404Reason = attempt.reason;
+                if (isRetryableCandidateStatus(attempt.status)) {
+                    if (attempt.status === 404) {
+                        markGeminiModelFailed404(cleanKey, nextModel);
+                    }
+                    lastFallbackReason = attempt.reason;
                     continue;
                 }
                 const e = new Error(attempt.reason);
@@ -1215,6 +1428,10 @@ async function recognizeWithGeminiVision(strokes, { apiKey, contextTitle = '', c
             }
 
             markGeminiModelWorking(cleanKey, nextModel);
+            if (typeof onModelResolved === 'function') {
+                try { onModelResolved(nextModel); } catch {}
+            }
+
             const payload = await attempt.res.json();
             const parts = payload?.candidates?.[0]?.content?.parts || [];
             const rawOut = parts.map((p) => p.text || '').join('').trim();
@@ -1237,14 +1454,14 @@ async function recognizeWithGeminiVision(strokes, { apiKey, contextTitle = '', c
         }
     }
 
-    const finalReason = last404Reason || 'HTTP 404: Nessun modello Gemini disponibile ha risposto';
+    const finalReason = lastFallbackReason || 'HTTP 404: Nessun modello Gemini disponibile ha risposto';
     const finalErr = new Error(finalReason);
     finalErr.userReason = finalReason;
     throw finalErr;
 }
 
 // ----------------------------------------------------------------------------
-// 5. RICONOSCIMENTO MULTI-PASS LOCALE (recognizeLineSmart)
+// 5. RICONOSCIMENTO MULTI-PASS LOCALE OFFLINE (recognizeLineSmart)
 // ----------------------------------------------------------------------------
 function computeReadabilityScore(text, confidence) {
     if (!text) return -10;
@@ -1263,32 +1480,85 @@ function isDirtyLineResult(text) {
 }
 
 export async function recognizeLineSmart(worker, canvas, lineMeta = { width: 200, height: 40 }) {
-    const runPass = async (psm) => {
+    const runPassOnCanvas = async (targetCanvas, psm) => {
         await worker.setParameters({
             tessedit_pageseg_mode: psm,
             preserve_interword_spaces: '1',
             user_defined_dpi: '300'
         }).catch(() => {});
-        const res = await worker.recognize(canvas);
+        const res = await worker.recognize(targetCanvas);
         const text = postProcessItalianOCR(res?.data?.text || '');
         const confidence = Math.max(0, Math.min(100, Number(res?.data?.confidence) || 0));
         return { text, confidence, psm };
     };
 
-    // Pass 1: Single Text Line (PSM 7)
-    const first = await runPass('7');
-    if (first.confidence >= 68 && first.text && !isDirtyLineResult(first.text)) {
+    // Pass 1: PSM 7 (Single Text Line) standard
+    const first = await runPassOnCanvas(canvas, '7');
+    let best = first;
+    let bestScore = computeReadabilityScore(first.text, first.confidence);
+
+    if (first.confidence >= 72 && first.text && !isDirtyLineResult(first.text)) {
         return first;
     }
 
-    // Pass 2: se riga corta -> PSM 8 (Single Word), altrimenti -> PSM 6 (Uniform Block)
-    const aspect = (lineMeta?.width || 1) / Math.max(1, lineMeta?.height || 1);
-    const secondPsm = aspect < 3.5 ? '8' : '6';
-    const second = await runPass(secondPsm);
+    // Pass 2: se confidenza < 72 (o risultato sporco) -> PSM 7 con tratto fine 3.0px
+    const preparedStrokes = Array.isArray(lineMeta?.preparedStrokes) ? lineMeta.preparedStrokes : null;
+    if (preparedStrokes && preparedStrokes.length > 0) {
+        const fineCanvas = rasterizeLineForOCR(preparedStrokes, { strokePx: 3.0 });
+        if (fineCanvas) {
+            const finePass = await runPassOnCanvas(fineCanvas, '7');
+            const fineScore = computeReadabilityScore(finePass.text, finePass.confidence);
+            if (fineScore > bestScore) {
+                best = { ...finePass, psm: '7-fine' };
+                bestScore = fineScore;
+            }
+        }
+    }
 
-    const score1 = computeReadabilityScore(first.text, first.confidence);
-    const score2 = computeReadabilityScore(second.text, second.confidence);
-    return score2 > score1 ? second : first;
+    if (best.confidence >= 72 && best.text && !isDirtyLineResult(best.text)) {
+        return best;
+    }
+
+    // Pass 3: PSM 8 singola parola se la riga ha gap netti tra parole (o parola singola compatta)
+    const wordClusters = Array.isArray(lineMeta?.wordClusters) ? lineMeta.wordClusters : [];
+    const hasClearWordGaps = Boolean(lineMeta?.hasClearWordGaps) && wordClusters.length >= 2;
+
+    if (hasClearWordGaps) {
+        const words = [];
+        let confWeighted = 0;
+        let charCount = 0;
+
+        for (const clusterStrokes of wordClusters) {
+            const wordCanvas = rasterizeLineForOCR(clusterStrokes);
+            if (!wordCanvas) continue;
+            const wRes = await runPassOnCanvas(wordCanvas, '8');
+            if (wRes.text) {
+                words.push(wRes.text);
+                confWeighted += wRes.confidence * wRes.text.length;
+                charCount += wRes.text.length;
+            }
+        }
+
+        const joinedText = postProcessItalianOCR(words.join(' '));
+        const joinedConf = charCount > 0 ? Math.round(confWeighted / charCount) : 0;
+        const wordPass = { text: joinedText, confidence: joinedConf, psm: '8-words' };
+        const wordScore = computeReadabilityScore(wordPass.text, wordPass.confidence);
+        if (wordScore > bestScore) {
+            best = wordPass;
+            bestScore = wordScore;
+        }
+    } else {
+        const aspect = (lineMeta?.width || 1) / Math.max(1, lineMeta?.height || 1);
+        const fallbackPsm = aspect < 3.5 ? '8' : '6';
+        const fallbackPass = await runPassOnCanvas(canvas, fallbackPsm);
+        const fallbackScore = computeReadabilityScore(fallbackPass.text, fallbackPass.confidence);
+        if (fallbackScore > bestScore) {
+            best = fallbackPass;
+            bestScore = fallbackScore;
+        }
+    }
+
+    return best;
 }
 
 async function recognizeWithLocalVectorTesseract(strokes, onProgress = null, outputMode = 'text') {
@@ -1307,10 +1577,17 @@ async function recognizeWithLocalVectorTesseract(strokes, onProgress = null, out
         for (let i = 0; i < lines.length; i++) {
             const line = lines[i];
             const deskewed = deskewLineStrokes(line);
-            const canvas = rasterizeLineForOCR(deskewed);
+            const deslanted = deslantLineStrokes(deskewed);
+            const { strokes: preparedStrokes, wordClusters, hasClearWordGaps } = expandLineWordGaps(deslanted, 0.18);
+            const canvas = rasterizeLineForOCR(preparedStrokes);
             if (!canvas) continue;
 
-            const best = await recognizeLineSmart(worker, canvas, line);
+            const best = await recognizeLineSmart(worker, canvas, {
+                ...line,
+                preparedStrokes,
+                wordClusters,
+                hasClearWordGaps
+            });
             if (best.text) {
                 recognizedLines.push(best.text);
                 weightedConfSum += best.confidence * best.text.length;
@@ -1342,11 +1619,13 @@ export async function recognizeHandwriting(strokes, onProgressOrOptions = null, 
     }
 
     const apiKey = String(opts.apiKey || '').trim();
+    const modelId = String(opts.modelId || '').trim();
     const useAiVision = Boolean(opts.useAiVision);
     const forceEngine = opts.forceEngine || 'auto'; // 'auto' | 'local' | 'ai-vision'
     const contextTitle = String(opts.contextTitle || '').trim();
     const contextLobe = String(opts.contextLobe || '').trim();
     const outputMode = ['text', 'schema', 'formulas'].includes(opts.outputMode) ? opts.outputMode : 'text';
+    const onModelResolved = typeof opts.onModelResolved === 'function' ? opts.onModelResolved : null;
     const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
 
     const shouldTryAi =
@@ -1366,9 +1645,11 @@ export async function recognizeHandwriting(strokes, onProgressOrOptions = null, 
         try {
             return await recognizeWithGeminiVision(strokes, {
                 apiKey,
+                modelId,
                 contextTitle,
                 contextLobe,
-                outputMode
+                outputMode,
+                onModelResolved
             });
         } catch (aiErr) {
             console.warn('AI Vision OCR non disponibile, fallback su Tesseract locale:', aiErr);

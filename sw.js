@@ -1,4 +1,4 @@
-const CACHE_NAME = 'thalam-vault-v22';
+const CACHE_NAME = 'thalam-vault-v23';
 const NETWORK_TIMEOUT_MS = 2500;
 
 const ASSETS_TO_CACHE = [
@@ -115,6 +115,7 @@ self.addEventListener('message', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
+  if (event.request.url && event.request.url.includes('generativelanguage.googleapis.com')) return;
   const reqUrl = new URL(event.request.url);
   if (reqUrl.hostname === 'generativelanguage.googleapis.com') return;
   if (event.request.method !== 'GET') return;

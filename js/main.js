@@ -43,7 +43,7 @@ const appState = {
     gridStyle: 'dots',
     customPalette: [...DEFAULT_PALETTE],
     palette: { ...THEMES.aether },
-    ocrPrefs: { geminiApiKey: '', useAiVision: false },
+    ocrPrefs: { geminiApiKey: '', useAiVision: false, modelId: '', availableModels: [] },
     activeBoardContext: { title: '', lobeLabel: '' },
     searchHighlightNodeIds: new Set()
 };
@@ -140,7 +140,11 @@ async function persistOcrPrefs() {
     if (!ThalamDB.db) return;
     await ThalamDB.setMeta('ocr_prefs', {
         geminiApiKey: String(appState.ocrPrefs.geminiApiKey || '').trim(),
-        useAiVision: Boolean(appState.ocrPrefs.useAiVision)
+        useAiVision: Boolean(appState.ocrPrefs.useAiVision),
+        modelId: String(appState.ocrPrefs.modelId || '').trim(),
+        availableModels: Array.isArray(appState.ocrPrefs.availableModels)
+            ? appState.ocrPrefs.availableModels.slice(0, 20)
+            : []
     });
 }
 
@@ -2130,6 +2134,32 @@ async function commitInlineRename() {
 // ----------------------------------------------------------------------------
 // MODALE IMPOSTAZIONI
 // ----------------------------------------------------------------------------
+function populateGeminiModelSelect(models = [], selectedModelId = '') {
+    const sel = document.getElementById('set-gemini-model');
+    if (!sel) return;
+    const cleanSelected = String(selectedModelId || '').trim();
+    const list = [];
+    const seen = new Set();
+
+    if (Array.isArray(models)) {
+        for (const m of models) {
+            const id = String(m || '').trim();
+            if (!id || seen.has(id)) continue;
+            seen.add(id);
+            list.push(id);
+        }
+    }
+    if (cleanSelected && !seen.has(cleanSelected)) {
+        list.unshift(cleanSelected);
+    }
+
+    sel.innerHTML = [
+        '<option value="">Automatico (più recente)</option>',
+        ...list.map((id) => `<option value="${escapeHTML(id)}">${escapeHTML(id)}</option>`)
+    ].join('');
+    sel.value = cleanSelected;
+}
+
 function updateSettingsOcrStatusBadge() {
     const ocrStatus = document.getElementById('settings-ocr-status');
     const apiKeyInp = document.getElementById('set-gemini-api-key');
@@ -2186,6 +2216,7 @@ function openSettingsModal() {
         aiToggle.checked = Boolean(appState.ocrPrefs.useAiVision);
         aiToggle.dataset.userTouched = '';
     }
+    populateGeminiModelSelect(appState.ocrPrefs.availableModels || [], appState.ocrPrefs.modelId || '');
     updateSettingsOcrStatusBadge();
     const testResEl = document.getElementById('gemini-key-test-result');
     if (testResEl) {
@@ -2219,13 +2250,24 @@ async function saveSettingsFromModal() {
 
     const apiKeyInp = document.getElementById('set-gemini-api-key');
     const aiToggle = document.getElementById('set-use-ai-vision');
+    const modelSel = document.getElementById('set-gemini-model');
     const prevKey = String(appState.ocrPrefs.geminiApiKey || '').trim();
     const nextKey = apiKeyInp ? apiKeyInp.value.trim() : prevKey;
     let nextUseAi = aiToggle ? Boolean(aiToggle.checked) : Boolean(appState.ocrPrefs.useAiVision);
     if (!nextKey) nextUseAi = false;
     else if (!prevKey && nextKey && aiToggle && !aiToggle.dataset.userTouched) nextUseAi = true;
 
-    appState.ocrPrefs = { geminiApiKey: nextKey, useAiVision: nextUseAi };
+    const nextModelId = nextKey && modelSel ? modelSel.value.trim() : '';
+    const nextAvailableModels = nextKey
+        ? (Array.isArray(appState.ocrPrefs.availableModels) ? appState.ocrPrefs.availableModels : [])
+        : [];
+
+    appState.ocrPrefs = {
+        geminiApiKey: nextKey,
+        useAiVision: nextUseAi,
+        modelId: nextModelId,
+        availableModels: nextAvailableModels
+    };
 
     await persistLobeSubtitles();
     await persistBoardPrefs();
@@ -2498,6 +2540,7 @@ function bindUIEvents() {
     document.getElementById('btn-force-app-update').addEventListener('click', forceAppUpdateWithoutDataLoss);
 
     const geminiKeyInp = document.getElementById('set-gemini-api-key');
+    const geminiModelSel = document.getElementById('set-gemini-model');
     const aiVisionToggle = document.getElementById('set-use-ai-vision');
     const toggleKeyBtn = document.getElementById('btn-toggle-gemini-key');
     const testKeyBtn = document.getElementById('btn-test-gemini-key');
@@ -2513,6 +2556,7 @@ function bindUIEvents() {
         testKeyBtn.addEventListener('click', async () => {
             const key = geminiKeyInp.value.trim();
             if (geminiKeyInp.value !== key) geminiKeyInp.value = key;
+            const preferredModelId = geminiModelSel ? geminiModelSel.value.trim() : '';
             testKeyBtn.disabled = true;
             testKeyBtn.textContent = 'Verifica...';
             testKeyRes.classList.remove('hidden', 'text-emerald-300', 'text-rose-300');
@@ -2520,6 +2564,7 @@ function bindUIEvents() {
             testKeyRes.textContent = 'Ricerca modelli Gemini attivi...';
 
             const result = await testGeminiApiKey(key, {
+                preferredModelId,
                 onStatus: (statusText) => {
                     testKeyRes.textContent = statusText;
                 }
@@ -2528,12 +2573,29 @@ function bindUIEvents() {
             testKeyBtn.textContent = 'Testa Chiave';
             testKeyRes.classList.remove('text-slate-300');
 
+            if (Array.isArray(result.models) && result.models.length > 0) {
+                appState.ocrPrefs.availableModels = result.models;
+                populateGeminiModelSelect(result.models, result.ok ? result.model : preferredModelId);
+            }
+
             if (result.ok) {
                 testKeyRes.classList.add('text-emerald-300');
                 testKeyRes.textContent = `✓ ${result.message}`;
                 if (aiVisionToggle && !aiVisionToggle.checked && !aiVisionToggle.dataset.userTouched) {
                     aiVisionToggle.checked = true;
                 }
+                if (geminiModelSel && result.model) {
+                    geminiModelSel.value = result.model;
+                }
+                appState.ocrPrefs = {
+                    geminiApiKey: key,
+                    useAiVision: aiVisionToggle ? Boolean(aiVisionToggle.checked) : true,
+                    modelId: result.model || '',
+                    availableModels: Array.isArray(result.models) && result.models.length > 0
+                        ? result.models
+                        : (appState.ocrPrefs.availableModels || [])
+                };
+                await persistOcrPrefs();
                 updateSettingsOcrStatusBadge();
             } else {
                 testKeyRes.classList.add('text-rose-300');
@@ -2745,6 +2807,20 @@ async function bootstrap() {
         onPaletteChange: async (nextPalette) => {
             appState.customPalette = nextPalette;
             if (ThalamDB.db) await ThalamDB.setMeta('custom_palette', nextPalette);
+        },
+        onOcrModelResolved: async (resolvedModelId) => {
+            const cleanId = String(resolvedModelId || '').trim();
+            if (!cleanId || !appState.ocrPrefs.geminiApiKey) return;
+            const prevModel = String(appState.ocrPrefs.modelId || '').trim();
+            const prevList = Array.isArray(appState.ocrPrefs.availableModels) ? appState.ocrPrefs.availableModels : [];
+            const nextList = prevList.includes(cleanId) ? prevList : [cleanId, ...prevList];
+            if (prevModel === cleanId && prevList.length === nextList.length) return;
+            appState.ocrPrefs = {
+                ...appState.ocrPrefs,
+                modelId: cleanId,
+                availableModels: nextList
+            };
+            await persistOcrPrefs();
         }
     });
 
@@ -2796,7 +2872,11 @@ async function bootstrap() {
         const key = String(savedOcrPrefs.geminiApiKey || '').trim();
         appState.ocrPrefs = {
             geminiApiKey: key,
-            useAiVision: Boolean(key && savedOcrPrefs.useAiVision)
+            useAiVision: Boolean(key && savedOcrPrefs.useAiVision),
+            modelId: key ? String(savedOcrPrefs.modelId || '').trim() : '',
+            availableModels: key && Array.isArray(savedOcrPrefs.availableModels)
+                ? savedOcrPrefs.availableModels.filter((m) => typeof m === 'string' && m.trim())
+                : []
         };
     }
 

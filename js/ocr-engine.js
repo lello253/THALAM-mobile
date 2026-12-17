@@ -1026,7 +1026,47 @@ function isThinkingConfigError(status, detail = '') {
 }
 
 function isRetryableCandidateStatus(status) {
-    return status === 404 || status === 403 || status === 429;
+    return (
+        status === 404 ||
+        status === 403 ||
+        status === 429 ||
+        status === 503 ||
+        status === 502 ||
+        status === 500
+    );
+}
+
+function syncDiscoveredModelDropdown(models, selectedModelId = '') {
+    if (typeof document === 'undefined' || !Array.isArray(models) || models.length === 0) return;
+    const sel = document.getElementById('ocr-model-select') || document.getElementById('set-gemini-model');
+    if (!sel || typeof sel.appendChild !== 'function') return;
+
+    const cleanSelected = String(selectedModelId || sel.value || '').trim();
+    const unique = [];
+    const seen = new Set();
+    for (const m of models) {
+        const id = String(m || '').trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        unique.push(id);
+    }
+    if (cleanSelected && !seen.has(cleanSelected)) {
+        unique.unshift(cleanSelected);
+    }
+
+    sel.textContent = '';
+    const autoOpt = document.createElement('option');
+    autoOpt.value = '';
+    autoOpt.textContent = 'Automatico (più recente)';
+    sel.appendChild(autoOpt);
+
+    for (const id of unique) {
+        const opt = document.createElement('option');
+        opt.value = id;
+        opt.textContent = id;
+        sel.appendChild(opt);
+    }
+    sel.value = cleanSelected;
 }
 
 function nowMs() {
@@ -1242,7 +1282,7 @@ export async function discoverVisionModels(apiKey, forceRefresh = false) {
 
 export const discoverBestVisionModel = discoverVisionModels;
 
-export async function testGeminiApiKey(apiKey, { preferredModelId = '', onStatus = null } = {}) {
+export async function testGeminiApiKey(apiKey, { preferredModelId = '', onStatus = null, onModelsDiscovered = null } = {}) {
     const cleanKey = String(apiKey || '').trim();
     if (!cleanKey) {
         return { ok: false, reason: 'Inserisci una Gemini API Key prima di testare.' };
@@ -1275,6 +1315,12 @@ export async function testGeminiApiKey(apiKey, { preferredModelId = '', onStatus
         return low.includes('flash') || /(?:^|-)pro(?:-|$)/.test(low);
     });
     const exposedModels = selectableModels.length > 0 ? selectableModels : discovered;
+
+    // Popola subito la tendina dei modelli scoperti PRIMA di lanciare il ping di test
+    syncDiscoveredModelDropdown(exposedModels, cleanPreferred);
+    if (typeof onModelsDiscovered === 'function') {
+        try { onModelsDiscovered(exposedModels); } catch {}
+    }
 
     const maxAttempts = Math.min(orderedCandidates.length, GEMINI_MAX_FALLBACK_CANDIDATES);
     let lastFallbackReason = '';
@@ -1315,7 +1361,8 @@ export async function testGeminiApiKey(apiKey, { preferredModelId = '', onStatus
             return { ok: false, models: exposedModels, reason: attempt.reason };
         } catch (err) {
             if (err && err.name === 'AbortError') {
-                return { ok: false, models: exposedModels, reason: `Timeout su ${modelId} (> 15s)` };
+                lastFallbackReason = `Timeout su ${modelId} (> 15s)`;
+                continue;
             }
             return { ok: false, models: exposedModels, reason: 'Errore di rete o connessione bloccata' };
         }
@@ -1324,7 +1371,7 @@ export async function testGeminiApiKey(apiKey, { preferredModelId = '', onStatus
     return {
         ok: false,
         models: exposedModels,
-        reason: lastFallbackReason || 'HTTP 404: Nessun modello Gemini disponibile ha risposto'
+        reason: lastFallbackReason || 'HTTP 503: Nessun modello Gemini disponibile ha risposto'
     };
 }
 
@@ -1446,15 +1493,14 @@ async function recognizeWithGeminiVision(
             };
         } catch (err) {
             if (err && err.name === 'AbortError') {
-                const te = new Error(`Timeout OCR su ${nextModel} (> 25s)`);
-                te.userReason = `Timeout OCR su ${nextModel} (> 25s)`;
-                throw te;
+                lastFallbackReason = `Timeout OCR su ${nextModel} (> 25s)`;
+                continue;
             }
             throw err;
         }
     }
 
-    const finalReason = lastFallbackReason || 'HTTP 404: Nessun modello Gemini disponibile ha risposto';
+    const finalReason = lastFallbackReason || 'HTTP 503: Nessun modello Gemini disponibile ha risposto';
     const finalErr = new Error(finalReason);
     finalErr.userReason = finalReason;
     throw finalErr;

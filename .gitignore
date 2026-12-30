@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Generated Capacitor web staging bundle (rebuilt via npm run prepare:web)
+www/
+
+# Android build outputs and local machine settings
+android/.gradle/
+android/.idea/
+android/build/
+android/app/build/
+android/capacitor-cordova-android-plugins/build/
+android/local.properties
+android/app/src/main/assets/public/
+*.apk
+*.aab
+*.iml
+.DS_Store

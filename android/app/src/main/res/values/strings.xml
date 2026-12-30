@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">THALAM</string>
+    <string name="title_activity_main">THALAM</string>
+    <string name="package_name">com.thalam.mobile</string>
+    <string name="custom_url_scheme">com.thalam.mobile</string>
+</resources>

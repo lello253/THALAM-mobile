@@ -1,0 +1,19 @@
+{
+  "name": "thalam-mobile",
+  "version": "1.0.0",
+  "private": true,
+  "description": "THALAM // A Second Mind — Android Capacitor Wrapper",
+  "scripts": {
+    "prepare:web": "node scripts/prepare-web.mjs",
+    "cap:sync": "npm run prepare:web && npx cap sync android",
+    "android:debug": "node scripts/build-android-debug.mjs",
+    "android:open": "npx cap open android"
+  },
+  "dependencies": {
+    "@capacitor/android": "^9.2.1",
+    "@capacitor/core": "^9.2.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^8.7.2"
+  }
+}

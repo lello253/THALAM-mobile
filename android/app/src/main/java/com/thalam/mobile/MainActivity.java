@@ -11,6 +11,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.activity.EdgeToEdge;
 import androidx.activity.SystemBarStyle;
+import androidx.appcompat.app.ActionBar;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
@@ -19,6 +20,9 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        // Apply NoActionBar theme before DecorView creation (EdgeToEdge touches DecorView)
+        setTheme(R.style.AppTheme_NoActionBar);
+
         // Enable true Edge-to-Edge across Android versions with transparent bars and light icons
         EdgeToEdge.enable(
             this,
@@ -28,8 +32,19 @@ public class MainActivity extends BridgeActivity {
 
         super.onCreate(savedInstanceState);
 
+        hideNativeActionBar();
         configureEdgeToEdgeWindow();
         configureWebViewNoBounce();
+    }
+
+    private void hideNativeActionBar() {
+        ActionBar supportActionBar = getSupportActionBar();
+        if (supportActionBar != null) {
+            supportActionBar.hide();
+        }
+        if (getActionBar() != null) {
+            getActionBar().hide();
+        }
     }
 
     private void configureEdgeToEdgeWindow() {

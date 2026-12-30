@@ -1,0 +1,22 @@
+{
+  "appId": "com.thalam.mobile",
+  "appName": "THALAM",
+  "webDir": "www",
+  "backgroundColor": "#030408",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "backgroundColor": "#030408",
+    "allowMixedContent": false,
+    "webContentsDebuggingEnabled": true
+  },
+  "plugins": {
+    "SystemBars": {
+      "insetsHandling": "native",
+      "style": "DARK",
+      "hidden": false,
+      "initialViewportFitValueHint": "cover"
+    }
+  }
+}

@@ -2,6 +2,12 @@
 // THALAM // DATABASE INDEXEDDB, COSTANTI ANATOMICHE, TEMI & HELPER BACKUP
 // ============================================================================
 
+import {
+    isNativeCapacitor,
+    readNativeVaultSnapshot,
+    writeNativeVaultSnapshot
+} from './native-storage.js';
+
 export const DEFAULT_LOBE_CONFIG = {
     CORTEX_FRONTAL: { key: 'CORTEX_FRONTAL', name: 'Lobo Frontale', subtitle: 'Area Principale 1', hex: '#38bdf8', rgb: [56, 189, 248], rgbStr: '56,189,248' },
     CORTEX_TEMPORAL: { key: 'CORTEX_TEMPORAL', name: 'Lobo Temporale', subtitle: 'Appunti & Idee', hex: '#c084fc', rgb: [192, 132, 252], rgbStr: '192,132,252' },
@@ -257,10 +263,16 @@ export function mergeBackupNeurons(existingNeurons, backupNeurons) {
 }
 
 // Database offline illimitato (schema ThalamVaultDB_v1 invariato e 100% retrocompatibile)
+// Su Android APK (Capacitor) mantiene un mirror atomico in Directory.Data/thalam-vault.json
+// con migrazione automatica da IndexedDB al primo avvio e ripristino automatico se la cache WebView viene pulita.
 export const ThalamDB = {
     db: null,
+    _mirrorTimer: null,
+    _lifecycleBound: false,
+    _reconciling: false,
+
     async init() {
-        return new Promise((resolve, reject) => {
+        await new Promise((resolve, reject) => {
             const req = indexedDB.open('ThalamVaultDB_v1', 1);
             req.onupgradeneeded = (e) => {
                 const db = e.target.result;
@@ -277,7 +289,137 @@ export const ThalamDB = {
             };
             req.onerror = () => reject(req.error);
         });
+
+        if (isNativeCapacitor()) {
+            this._bindNativeLifecycleFlush();
+            await this._reconcileNativeMirrorOnStartup();
+        }
     },
+
+    _bindNativeLifecycleFlush() {
+        if (this._lifecycleBound || typeof window === 'undefined') return;
+        this._lifecycleBound = true;
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') {
+                this.flushNativeMirrorNow();
+            }
+        });
+        window.addEventListener('pagehide', () => {
+            this.flushNativeMirrorNow();
+        });
+    },
+
+    async _putNeuronRaw(neuron) {
+        return new Promise((resolve, reject) => {
+            const tx = this.db.transaction('neurons', 'readwrite');
+            tx.objectStore('neurons').put(neuron);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+        });
+    },
+
+    async _clearNeuronsRaw() {
+        return new Promise((resolve, reject) => {
+            const tx = this.db.transaction('neurons', 'readwrite');
+            tx.objectStore('neurons').clear();
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+        });
+    },
+
+    async _setMetaRaw(key, value) {
+        return new Promise((resolve, reject) => {
+            const tx = this.db.transaction('meta', 'readwrite');
+            tx.objectStore('meta').put({ key, value });
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+        });
+    },
+
+    async _reconcileNativeMirrorOnStartup() {
+        this._reconciling = true;
+        try {
+            const [idbNeurons, idbMeta, nativeSnap] = await Promise.all([
+                this.getAllNeurons(),
+                this.getAllMeta(),
+                readNativeVaultSnapshot()
+            ]);
+
+            if (!nativeSnap) {
+                // Primo avvio dopo aggiornamento: migra i dati esistenti di IndexedDB in Directory.Data
+                await writeNativeVaultSnapshot({ neurons: idbNeurons, meta: idbMeta });
+                return;
+            }
+
+            const nativeNeurons = Array.isArray(nativeSnap.neurons) ? nativeSnap.neurons : [];
+            const nativeMeta = nativeSnap.meta && typeof nativeSnap.meta === 'object' ? nativeSnap.meta : {};
+
+            const idbEmptyOrDefault = idbNeurons.length === 0 || !hasMeaningfulVaultContent(idbNeurons);
+            const nativeHasData = nativeNeurons.length > 0 && (hasMeaningfulVaultContent(nativeNeurons) || idbNeurons.length === 0);
+
+            if (idbEmptyOrDefault && nativeHasData) {
+                // Ripristino automatico da Directory.Data (es. pulizia cache/WebView da parte di Android/HyperOS)
+                await this._clearNeuronsRaw();
+                for (const n of nativeNeurons) {
+                    if (n && n.id) {
+                        await this._putNeuronRaw(n);
+                    }
+                }
+                for (const [k, v] of Object.entries(nativeMeta)) {
+                    await this._setMetaRaw(k, v);
+                }
+                return;
+            }
+
+            // IndexedDB intatto: ripristina eventuali meta mancanti dal file nativo e mantieni allineato il mirror
+            let metaBackfilled = false;
+            for (const [k, v] of Object.entries(nativeMeta)) {
+                if (!(k in idbMeta) && v !== null && v !== undefined) {
+                    await this._setMetaRaw(k, v);
+                    idbMeta[k] = v;
+                    metaBackfilled = true;
+                }
+            }
+            if (metaBackfilled || idbNeurons.length !== nativeNeurons.length) {
+                await writeNativeVaultSnapshot({ neurons: idbNeurons, meta: idbMeta });
+            }
+        } catch (err) {
+            console.warn('[ThalamDB] Native mirror startup reconcile failed:', err);
+        } finally {
+            this._reconciling = false;
+        }
+    },
+
+    scheduleNativeMirrorSync(immediate = false) {
+        if (!isNativeCapacitor() || !this.db || this._reconciling) return;
+        clearTimeout(this._mirrorTimer);
+        if (immediate) {
+            this._mirrorTimer = null;
+            this.flushNativeMirrorNow();
+            return;
+        }
+        this._mirrorTimer = setTimeout(() => {
+            this._mirrorTimer = null;
+            this.flushNativeMirrorNow();
+        }, 350);
+    },
+
+    async flushNativeMirrorNow() {
+        if (!isNativeCapacitor() || !this.db || this._reconciling) return false;
+        clearTimeout(this._mirrorTimer);
+        this._mirrorTimer = null;
+        try {
+            const [neurons, meta] = await Promise.all([
+                this.getAllNeurons(),
+                this.getAllMeta()
+            ]);
+            return await writeNativeVaultSnapshot({ neurons, meta });
+        } catch (err) {
+            console.warn('[ThalamDB] Native mirror flush failed:', err);
+            return false;
+        }
+    },
+
     async getAllNeurons() {
         return new Promise((resolve) => {
             const tx = this.db.transaction('neurons', 'readonly');
@@ -287,27 +429,36 @@ export const ThalamDB = {
         });
     },
     async putNeuron(neuron) {
-        return new Promise((resolve, reject) => {
-            const tx = this.db.transaction('neurons', 'readwrite');
-            tx.objectStore('neurons').put(neuron);
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error);
-        });
+        await this._putNeuronRaw(neuron);
+        this.scheduleNativeMirrorSync(false);
     },
     async deleteNeuron(id) {
-        return new Promise((resolve, reject) => {
+        await new Promise((resolve, reject) => {
             const tx = this.db.transaction('neurons', 'readwrite');
             tx.objectStore('neurons').delete(id);
             tx.oncomplete = () => resolve();
             tx.onerror = () => reject(tx.error);
         });
+        this.scheduleNativeMirrorSync(true);
     },
     async clearNeurons() {
-        return new Promise((resolve, reject) => {
-            const tx = this.db.transaction('neurons', 'readwrite');
-            tx.objectStore('neurons').clear();
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error);
+        await this._clearNeuronsRaw();
+        this.scheduleNativeMirrorSync(true);
+    },
+    async getAllMeta() {
+        return new Promise((resolve) => {
+            const tx = this.db.transaction('meta', 'readonly');
+            const req = tx.objectStore('meta').getAll();
+            req.onsuccess = () => {
+                const map = {};
+                for (const item of (req.result || [])) {
+                    if (item && typeof item.key === 'string') {
+                        map[item.key] = item.value;
+                    }
+                }
+                resolve(map);
+            };
+            req.onerror = () => resolve({});
         });
     },
     async getMeta(key) {
@@ -319,11 +470,7 @@ export const ThalamDB = {
         });
     },
     async setMeta(key, value) {
-        return new Promise((resolve, reject) => {
-            const tx = this.db.transaction('meta', 'readwrite');
-            tx.objectStore('meta').put({ key, value });
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error);
-        });
+        await this._setMetaRaw(key, value);
+        this.scheduleNativeMirrorSync(false);
     }
 };

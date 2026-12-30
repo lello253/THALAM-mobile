@@ -4,6 +4,7 @@
 
 import { getCanvasFontSpec } from './db.js';
 import { finalizeStrokeBounds, renderStrokeToContext, resolveInkColor } from './ink-engine.js';
+import { isNativeCapacitor, saveUserFileNative, blobToBase64 } from './native-storage.js';
 
 function wrapCanvasTextLines(ctx, text, maxWidth) {
     const rawLines = String(text || '').split('\n');
@@ -311,11 +312,39 @@ export async function exportBoardToPDF({ strokes = [], cards = [], images = [], 
         const safeName = (String(title || 'Lavagna_THALAM').trim())
             .replace(/[\\/:*?"<>|]+/g, '_')
             .replace(/\s+/g, '_');
+        const pdfFilename = `${safeName}.pdf`;
+
+        if (isNativeCapacitor()) {
+            const base64Pdf = await blobToBase64(pdfBlob);
+            const res = await saveUserFileNative({
+                filename: pdfFilename,
+                data: base64Pdf,
+                isBase64: true,
+                shareTitle: safeName,
+                shareText: `PDF THALAM (${jpegPages.length} pag.)`,
+                dialogTitle: 'Salva o condividi PDF'
+            });
+            if (res.ok) {
+                if (onToast) {
+                    if (res.mode === 'documents') {
+                        onToast(`✓ PDF salvato in Documents/THALAM (${jpegPages.length} pag.)`);
+                    } else if (res.mode === 'external') {
+                        onToast(`✓ PDF salvato in cartella app THALAM (${jpegPages.length} pag.)`);
+                    } else {
+                        onToast(`✓ PDF condiviso (${jpegPages.length} pag.)`);
+                    }
+                }
+                return;
+            }
+            if (res.aborted) {
+                return;
+            }
+        }
 
         const url = URL.createObjectURL(pdfBlob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `${safeName}.pdf`;
+        a.download = pdfFilename;
         document.body.appendChild(a);
         a.click();
         a.remove();

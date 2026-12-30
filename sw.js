@@ -1,4 +1,4 @@
-const CACHE_NAME = 'thalam-vault-v24';
+const CACHE_NAME = 'thalam-vault-v25';
 const NETWORK_TIMEOUT_MS = 2500;
 
 const ASSETS_TO_CACHE = [
@@ -6,6 +6,7 @@ const ASSETS_TO_CACHE = [
   './index.html',
   './manifest.json',
   './css/styles.css',
+  './js/native-storage.js',
   './js/db.js',
   './js/ink-engine.js',
   './js/ocr-engine.js',

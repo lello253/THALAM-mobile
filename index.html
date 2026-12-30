@@ -73,7 +73,7 @@
                             <span style="color:rgba(255,255,255,0.15);">|</span>
                             <label title="Importa backup JSON" class="text-xs font-mono-code text-slate-300 hover-bg px-1-5 py-0-5 rounded cursor-pointer">
                                 IMPORTA
-                                <input type="file" id="vault-import-input" accept=".json" class="hidden">
+                                <input type="file" id="vault-import-input" accept=".json,application/json" class="hidden">
                             </label>
                             <div id="backup-reminder-badge" class="hidden flex items-center gap-1-5 px-2 py-0-5 rounded-xl bg-amber-tint-15 border-amber-40 text-11 font-mono-code text-amber-200">
                                 <button id="btn-backup-now" type="button" title="Salva subito un backup JSON" class="flex items-center gap-1-5 cursor-pointer hover-white">
@@ -804,7 +804,7 @@
                     </button>
                     <label class="px-3-5 py-2 rounded-xl bg-glass-8 hover-bg border-15 text-xs font-mono-code text-slate-200 cursor-pointer">
                         ↑ Ripristina da File (.json)
-                        <input id="settings-import-input" type="file" accept=".json" class="hidden">
+                        <input id="settings-import-input" type="file" accept=".json,application/json" class="hidden">
                     </label>
                 </div>
             </div>

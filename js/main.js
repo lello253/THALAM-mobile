@@ -22,6 +22,13 @@ import { createBrain3DEngine } from './brain3d.js';
 import { createBoardController } from './board.js';
 import { exportBoardToPDF } from './pdf-export.js';
 import { testGeminiApiKey } from './ocr-engine.js';
+import {
+    isNativeCapacitor,
+    saveUserFileNative,
+    shareFileNative,
+    getNativeVaultStat,
+    cleanupServiceWorkerOnNative
+} from './native-storage.js';
 
 const appState = {
     activeView: 'brain', // 'brain' | 'board'
@@ -467,7 +474,7 @@ function buildVaultBackupObject() {
     const jsonText = JSON.stringify(payload, null, 2);
     const filename = `THALAM_backup_${new Date().toISOString().slice(0, 10)}.json`;
     const blob = new Blob([jsonText], { type: 'application/json' });
-    return { filename, blob };
+    return { filename, blob, jsonText };
 }
 
 async function markBackupCompleted() {
@@ -475,6 +482,7 @@ async function markBackupCompleted() {
     backupReminderDismissedThisSession = false;
     if (ThalamDB.db) {
         await ThalamDB.setMeta('last_backup_at', lastBackupTimestamp);
+        await ThalamDB.flushNativeMirrorNow();
     }
     updateBackupReminderUI();
     const lbl = document.getElementById('settings-last-backup-label');
@@ -493,14 +501,61 @@ function triggerBlobDownload(blob, filename) {
 }
 
 async function exportVaultBackup() {
-    const { filename, blob } = buildVaultBackupObject();
+    const { filename, blob, jsonText } = buildVaultBackupObject();
+
+    if (isNativeCapacitor()) {
+        const res = await saveUserFileNative({
+            filename,
+            data: jsonText,
+            isBase64: false,
+            shareTitle: 'THALAM Backup',
+            shareText: `Backup THALAM (${backendNeurons.length} lavagne)`,
+            dialogTitle: 'Salva o condividi backup THALAM'
+        });
+        if (res.ok) {
+            await markBackupCompleted();
+            if (res.mode === 'documents') {
+                showToast('✓ Backup salvato in Documents/THALAM');
+            } else if (res.mode === 'external') {
+                showToast('✓ Backup salvato in cartella app THALAM');
+            } else {
+                showToast('✓ Backup condiviso');
+            }
+            return;
+        }
+        if (res.aborted) return;
+        showToast('Errore durante il salvataggio del backup');
+        return;
+    }
+
     triggerBlobDownload(blob, filename);
     await markBackupCompleted();
     showToast('✓ Backup esportato in Download');
 }
 
 async function shareVaultBackup() {
-    const { filename, blob } = buildVaultBackupObject();
+    const { filename, blob, jsonText } = buildVaultBackupObject();
+
+    if (isNativeCapacitor()) {
+        const res = await shareFileNative({
+            filename,
+            data: jsonText,
+            isBase64: false,
+            title: 'THALAM Backup',
+            text: `Backup THALAM (${backendNeurons.length} lavagne)`,
+            dialogTitle: 'Condividi backup THALAM'
+        });
+        if (res.ok) {
+            await markBackupCompleted();
+            showToast('✓ Backup condiviso');
+            return;
+        }
+        if (res.aborted) return;
+        // Fallback al salvataggio locale nativo se lo share sheet non è disponibile
+        await exportVaultBackup();
+        return;
+    }
+
     try {
         const file = new File([blob], filename, { type: 'application/json' });
         if (navigator.share && (!navigator.canShare || navigator.canShare({ files: [file] }))) {
@@ -608,6 +663,7 @@ async function executeBackupImport(mode) {
             await persistBoardPrefs();
         }
 
+        await ThalamDB.flushNativeMirrorNow();
         backendNeurons = await ThalamDB.getAllNeurons();
         rebuildSynapsesFromNeurons();
         syncConnectomeAndViews();
@@ -658,6 +714,22 @@ async function refreshStorageInfoUI() {
     const badge = document.getElementById('storage-persist-badge');
     const estLbl = document.getElementById('storage-estimate-label');
 
+    if (isNativeCapacitor()) {
+        const nativeStat = await getNativeVaultStat();
+        if (badge) {
+            badge.textContent = nativeStat ? 'Nativo (Data)' : 'Nativo';
+            badge.classList.add('is-protected');
+        }
+        if (estLbl) {
+            if (nativeStat && Number.isFinite(Number(nativeStat.size))) {
+                estLbl.textContent = `${formatBytes(nativeStat.size)} (thalam-vault.json)`;
+            } else {
+                estLbl.textContent = 'Filesystem Android (Data)';
+            }
+        }
+        return;
+    }
+
     if (badge) {
         if (navigator.storage && navigator.storage.persisted) {
             try {
@@ -696,6 +768,12 @@ async function forceAppUpdateWithoutDataLoss() {
     showToast('Aggiornamento cache app (dati al sicuro)...');
 
     try {
+        if (isNativeCapacitor()) {
+            await ThalamDB.flushNativeMirrorNow();
+            await cleanupServiceWorkerOnNative();
+            return;
+        }
+
         // Cancella ESCLUSIVAMENTE Cache Storage (window.caches) — NON tocca mai IndexedDB
         if ('caches' in window && window.caches) {
             const cacheKeys = await window.caches.keys();
@@ -722,6 +800,12 @@ async function forceAppUpdateWithoutDataLoss() {
 }
 
 function registerServiceWorkerWithUpdates() {
+    if (isNativeCapacitor()) {
+        // Nell'APK nativo gli asset sono locali: rimuovi eventuali SW residui e non registrarne di nuovi
+        cleanupServiceWorkerOnNative();
+        return;
+    }
+
     if (!('serviceWorker' in navigator)) return;
 
     navigator.serviceWorker.addEventListener('controllerchange', () => {

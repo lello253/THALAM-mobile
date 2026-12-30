@@ -14,5 +14,7 @@ android/local.properties
 android/app/src/main/assets/public/
 *.apk
 *.aab
+*.keystore
+*.jks
 *.iml
 .DS_Store

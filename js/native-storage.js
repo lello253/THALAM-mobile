@@ -40,6 +40,11 @@ export function getSharePlugin() {
     return (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Share) || null;
 }
 
+export function getAppPlugin() {
+    if (!isNativeCapacitor()) return null;
+    return (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.App) || null;
+}
+
 async function readJsonFileFromData(path) {
     const fs = getFilesystemPlugin();
     if (!fs) return null;
@@ -149,7 +154,7 @@ export async function getNativeVaultStat() {
  * attempting writes to Directory.Documents. Never throws if denied or blocked
  * by OEM policies (e.g. Xiaomi HyperOS Scoped Storage).
  */
-async function ensureDocumentsPermission(fs) {
+async function ensureDocumentsPermission(fs, { promptUser = true } = {}) {
     try {
         if (typeof fs.checkPermissions === 'function') {
             const status = await fs.checkPermissions();
@@ -160,7 +165,7 @@ async function ensureDocumentsPermission(fs) {
                 return false;
             }
         }
-        if (typeof fs.requestPermissions === 'function') {
+        if (promptUser && typeof fs.requestPermissions === 'function') {
             const req = await fs.requestPermissions();
             return Boolean(req && req.publicStorage === 'granted');
         }
@@ -256,7 +261,7 @@ export async function saveUserFileNative({
     }
 
     // 1. Try public Documents/THALAM/ after cleanly verifying permissions
-    const hasDocsPerm = await ensureDocumentsPermission(fs);
+    const hasDocsPerm = await ensureDocumentsPermission(fs, { promptUser: true });
     if (hasDocsPerm) {
         try {
             const res = await fs.writeFile({
@@ -299,6 +304,90 @@ export async function saveUserFileNative({
         text: shareText,
         dialogTitle
     });
+}
+
+/**
+ * Silent background auto-backup for Android: writes to Documents/THALAM/ if
+ * permitted and writable, otherwise falls back silently to Directory.External/THALAM/.
+ * Never opens permission prompts or Share sheets in the background.
+ */
+export async function saveSilentBackupNative({ filename, data }) {
+    const fs = getFilesystemPlugin();
+    if (!fs) {
+        return { ok: false, reason: 'unavailable' };
+    }
+
+    const relPath = `${EXPORT_SUBDIR}/${filename}`;
+    const baseOpts = {
+        path: relPath,
+        data,
+        encoding: ENCODING_UTF8,
+        recursive: true
+    };
+
+    const hasDocsPerm = await ensureDocumentsPermission(fs, { promptUser: false });
+    if (hasDocsPerm) {
+        try {
+            const res = await fs.writeFile({
+                ...baseOpts,
+                directory: DIR_DOCUMENTS
+            });
+            return {
+                ok: true,
+                mode: 'documents',
+                path: `Documents/${relPath}`,
+                uri: res?.uri || ''
+            };
+        } catch (err) {
+            console.warn('[THALAM NativeStorage] Silent Documents backup blocked, using External fallback:', err);
+        }
+    }
+
+    try {
+        const res = await fs.writeFile({
+            ...baseOpts,
+            directory: DIR_EXTERNAL
+        });
+        return {
+            ok: true,
+            mode: 'external',
+            path: `Android/data/com.thalam.mobile/files/${relPath}`,
+            uri: res?.uri || ''
+        };
+    } catch (err) {
+        console.warn('[THALAM NativeStorage] Silent External backup failed:', err);
+        return { ok: false, error: err };
+    }
+}
+
+/**
+ * Registers the native Android hardware/gesture Back button listener via
+ * window.Capacitor.Plugins.App (zero-bundler safe).
+ */
+export function registerNativeBackButton(handler) {
+    const app = getAppPlugin();
+    if (!app || typeof app.addListener !== 'function') {
+        return null;
+    }
+    try {
+        return app.addListener('backButton', (event) => {
+            try {
+                handler(event, app);
+            } catch (err) {
+                console.warn('[THALAM NativeStorage] backButton handler error:', err);
+            }
+        });
+    } catch (err) {
+        console.warn('[THALAM NativeStorage] Failed to attach backButton listener:', err);
+        return null;
+    }
+}
+
+export function exitNativeApp() {
+    const app = getAppPlugin();
+    if (app && typeof app.exitApp === 'function') {
+        app.exitApp();
+    }
 }
 
 /**

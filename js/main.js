@@ -10,6 +10,8 @@ import {
     PAPER_THEMES,
     DEFAULT_PALETTE,
     ThalamDB,
+    BACKUP_REMINDER_MS,
+    hasMeaningfulVaultContent,
     getLobeStyle,
     escapeHTML,
     getDaysSinceLastBackup,
@@ -25,8 +27,11 @@ import { testGeminiApiKey } from './ocr-engine.js';
 import {
     isNativeCapacitor,
     saveUserFileNative,
+    saveSilentBackupNative,
     shareFileNative,
     getNativeVaultStat,
+    registerNativeBackButton,
+    exitNativeApp,
     cleanupServiceWorkerOnNative
 } from './native-storage.js';
 
@@ -51,6 +56,7 @@ const appState = {
     customPalette: [...DEFAULT_PALETTE],
     palette: { ...THEMES.aether },
     ocrPrefs: { geminiApiKey: '', useAiVision: false, modelId: '', availableModels: [] },
+    autoBackupEnabled: true,
     activeBoardContext: { title: '', lobeLabel: '' },
     searchHighlightNodeIds: new Set()
 };
@@ -575,6 +581,102 @@ async function shareVaultBackup() {
     triggerBlobDownload(blob, filename);
     await markBackupCompleted();
     showToast('✓ Backup scaricato (condivisione non supportata su questo browser)');
+}
+
+async function maybeRunWeeklyAutoBackup() {
+    if (!isNativeCapacitor() || !appState.autoBackupEnabled) return;
+    if (!hasMeaningfulVaultContent(backendNeurons)) return;
+    if (lastBackupTimestamp && (Date.now() - lastBackupTimestamp) < BACKUP_REMINDER_MS) return;
+
+    try {
+        const { jsonText } = buildVaultBackupObject();
+        const autoFilename = `THALAM_auto_backup_${new Date().toISOString().slice(0, 10)}.json`;
+        const res = await saveSilentBackupNative({
+            filename: autoFilename,
+            data: jsonText
+        });
+        if (res && res.ok) {
+            await markBackupCompleted();
+            if (res.mode === 'documents') {
+                showToast('✓ Auto-backup salvato in Documents/THALAM');
+            } else {
+                showToast('✓ Auto-backup salvato in cartella app THALAM');
+            }
+        }
+    } catch (err) {
+        console.warn('[THALAM] Weekly auto-backup skipped:', err);
+    }
+}
+
+function isElementOpen(id) {
+    const el = document.getElementById(id);
+    return Boolean(el && !el.classList.contains('hidden'));
+}
+
+function handleNativeBackButton() {
+    // 1. Chiudi eventuali modali, drawer o popover aperti
+    if (isElementOpen('import-backup-modal')) {
+        closeImportBackupModal();
+        return;
+    }
+    if (isElementOpen('settings-modal')) {
+        closeSettingsModal();
+        return;
+    }
+    if (isElementOpen('ocr-preview-modal')) {
+        const closeOcrBtn = document.getElementById('btn-close-ocr-modal');
+        if (closeOcrBtn) closeOcrBtn.click();
+        else document.getElementById('ocr-preview-modal')?.classList.add('hidden');
+        return;
+    }
+    if (isElementOpen('archive-drawer')) {
+        toggleArchiveDrawer(false);
+        return;
+    }
+    if (isElementOpen('synapse-picker-popover')) {
+        toggleSynapsePicker(null, false);
+        return;
+    }
+    if (isElementOpen('color-picker-popover') || isElementOpen('paper-theme-popover')) {
+        closeBoardPopovers();
+        return;
+    }
+    if (isElementOpen('search-results-popover')) {
+        closeSearchPalette();
+        return;
+    }
+    if (isRenamingInline) {
+        commitInlineRename();
+        return;
+    }
+
+    // 2. Se in modalità Zen, esci dalla modalità Zen
+    if (appState.activeView === 'board' && appState.zenMode) {
+        setZenMode(false);
+        return;
+    }
+
+    // 3. Se dentro una lavagna, torna alla vista 3D
+    if (appState.activeView === 'board') {
+        switchView('brain');
+        return;
+    }
+
+    // 4. Se la vista CORTEX è aperta sulla home, chiudila tornando al 3D
+    if (appState.cortexOpen) {
+        toggleCortexView(false);
+        return;
+    }
+
+    // 5. Già nella home 3D: esci dall'app
+    exitNativeApp();
+}
+
+function setupNativeBackButton() {
+    if (!isNativeCapacitor()) return;
+    registerNativeBackButton(() => {
+        handleNativeBackButton();
+    });
 }
 
 function closeImportBackupModal() {
@@ -2288,6 +2390,11 @@ function openSettingsModal() {
     document.getElementById('set-input-mode').value = appState.inputMode;
     document.getElementById('set-dock-side').value = appState.dockSide;
 
+    const autoBackupToggle = document.getElementById('set-auto-backup-enabled');
+    if (autoBackupToggle) {
+        autoBackupToggle.checked = Boolean(appState.autoBackupEnabled);
+    }
+
     const apiKeyInp = document.getElementById('set-gemini-api-key');
     const aiToggle = document.getElementById('set-use-ai-vision');
     const toggleVisBtn = document.getElementById('btn-toggle-gemini-key');
@@ -2332,6 +2439,11 @@ async function saveSettingsFromModal() {
     setInputMode(document.getElementById('set-input-mode').value || 'pen-touch', false);
     setDockSide(document.getElementById('set-dock-side').value || 'right', false);
 
+    const autoBackupToggle = document.getElementById('set-auto-backup-enabled');
+    if (autoBackupToggle) {
+        appState.autoBackupEnabled = Boolean(autoBackupToggle.checked);
+    }
+
     const apiKeyInp = document.getElementById('set-gemini-api-key');
     const aiToggle = document.getElementById('set-use-ai-vision');
     const modelSel = document.getElementById('set-gemini-model');
@@ -2356,6 +2468,9 @@ async function saveSettingsFromModal() {
     await persistLobeSubtitles();
     await persistBoardPrefs();
     await persistOcrPrefs();
+    if (ThalamDB.db) {
+        await ThalamDB.setMeta('auto_backup_enabled', appState.autoBackupEnabled);
+    }
 
     syncLobeSelectOptions();
     updateIsolatedLobeUI();
@@ -3006,6 +3121,10 @@ async function bootstrap() {
     if (typeof savedBackupTs === 'number' && savedBackupTs > 0) {
         lastBackupTimestamp = savedBackupTs;
     }
+    const savedAutoBackup = await ThalamDB.getMeta('auto_backup_enabled');
+    if (typeof savedAutoBackup === 'boolean') {
+        appState.autoBackupEnabled = savedAutoBackup;
+    }
     updateBackupReminderUI();
 
     rebuildSynapsesFromNeurons();
@@ -3019,7 +3138,14 @@ async function bootstrap() {
         openExistingNeuron(initialMem, initialMem._mappedNodeCode || 'NODE', false);
     }
 
+    setupNativeBackButton();
     registerServiceWorkerWithUpdates();
+
+    if (isNativeCapacitor()) {
+        setTimeout(() => {
+            maybeRunWeeklyAutoBackup();
+        }, 1500);
+    }
 }
 
 document.addEventListener('DOMContentLoaded', bootstrap);

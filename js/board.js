@@ -6,6 +6,7 @@
 import {
     PAPER_THEMES,
     DEFAULT_PALETTE,
+    EXTENDED_INK_COLORS,
     TEXT_FONTS,
     getTextFontStack,
     getCanvasFontSpec,
@@ -199,6 +200,7 @@ export function createBoardController({
     onToolChange,
     onColorChange,
     onPaletteChange,
+    onTextPrefsChange,
     onOpenWikiLink,
     onOcrModelResolved
 }) {
@@ -317,10 +319,226 @@ export function createBoardController({
     let ocrPendingContext = null;
     let ocrSelectedFontSize = 16;
     let ocrSelectedFontFamily = 'Plus Jakarta Sans';
+    let ocrSelectedTextColor = 'ink-auto';
     let ocrSelectedOutputMode = 'text';
     let ocrBusy = false;
     let lastPreferredFontSize = 16;
+    let lastPreferredFontFamily = 'Plus Jakarta Sans';
+    let lastPreferredTextColor = 'ink-auto';
     let suppressInlineBlur = false;
+
+    function notifyTextPrefsChanged() {
+        if (onTextPrefsChange) {
+            onTextPrefsChange({
+                fontFamily: lastPreferredFontFamily,
+                textColor: lastPreferredTextColor
+            });
+        }
+    }
+
+    function getFullTextColorOptions() {
+        const seen = new Set(['ink-auto']);
+        const out = ['ink-auto'];
+        const merged = [...(state.customPalette || []), ...EXTENDED_INK_COLORS];
+        for (const raw of merged) {
+            const hex = String(raw || '').trim().toLowerCase();
+            if (!hex || seen.has(hex)) continue;
+            seen.add(hex);
+            out.push(hex);
+        }
+        return out;
+    }
+
+    function applyColorToActiveCard(nextColor) {
+        const card = getActiveTextCard();
+        if (!card) return;
+        const clean = nextColor || 'ink-auto';
+        const before = cloneCards(state.cards);
+        card.textColor = clean;
+        lastPreferredTextColor = clean;
+        notifyTextPrefsChanged();
+        pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
+        if (state.textSelection.editingId === card.id) syncInlineTextareaTransform();
+        else renderInfiniteBoard();
+        syncCardFormatToolbarUI(card);
+        if (onScheduleSave) onScheduleSave();
+    }
+
+    function syncOcrColorUI() {
+        const wrap = document.getElementById('ocr-color-swatches');
+        const cur = (ocrSelectedTextColor || 'ink-auto').toLowerCase();
+        if (wrap) {
+            wrap.querySelectorAll('[data-ocr-color]').forEach((b) => {
+                b.classList.toggle('is-active', (b.dataset.ocrColor || '').toLowerCase() === cur);
+            });
+            const customInp = wrap.querySelector('#ocr-custom-color-input');
+            if (customInp && /^#[0-9a-f]{6}$/i.test(cur)) {
+                customInp.value = cur;
+            }
+        }
+        const ta = document.getElementById('ocr-preview-textarea');
+        if (ta) {
+            // La modale OCR ha sfondo scuro: risolviamo 'ink-auto' su 'obsidian'
+            ta.style.color = resolveInkColor(ocrSelectedTextColor || 'ink-auto', 'obsidian', false);
+        }
+    }
+
+    function renderCardColorSwatches() {
+        const wrap = document.getElementById('card-color-swatches');
+        if (!wrap) return;
+        wrap.innerHTML = '';
+
+        const colors = getFullTextColorOptions();
+        for (const col of colors) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.dataset.cardColor = col;
+            if (col === 'ink-auto') {
+                btn.title = 'Colore Auto (adattivo allo sfondo)';
+                btn.className = 'palette-swatch swatch-auto fmt-color-btn';
+            } else {
+                btn.title = col.toUpperCase();
+                btn.className = 'palette-swatch fmt-color-btn';
+                btn.style.background = col;
+            }
+            btn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                applyColorToActiveCard(col);
+            });
+            wrap.appendChild(btn);
+        }
+
+        const customLabel = document.createElement('label');
+        customLabel.className = 'text-color-custom-label';
+        customLabel.title = 'Scegli qualsiasi colore personalizzato';
+        const customInp = document.createElement('input');
+        customInp.type = 'color';
+        customInp.id = 'card-custom-color-input';
+        customInp.value = '#7dd3fc';
+        customLabel.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+        customInp.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+        customInp.addEventListener('input', (ev) => {
+            ev.stopPropagation();
+            applyColorToActiveCard(ev.target.value);
+        });
+        customLabel.appendChild(customInp);
+        wrap.appendChild(customLabel);
+
+        const activeCard = getActiveTextCard();
+        if (activeCard) syncCardFormatToolbarUI(activeCard);
+    }
+
+    function renderCardFontMenu() {
+        const fontMenu = document.getElementById('card-font-menu');
+        if (!fontMenu) return;
+        fontMenu.innerHTML = '';
+
+        for (const f of TEXT_FONTS) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.dataset.cardFont = f.key;
+            btn.className = 'font-option-btn';
+            btn.style.fontFamily = f.stack;
+            if (f.key === 'Caveat' || f.key === 'Kalam') btn.style.fontSize = '15.5px';
+            else if (f.key === 'JetBrains Mono') btn.style.fontSize = '12px';
+            btn.innerHTML = `<span>${escapeHTML(f.key)}</span><span class="font-option-tag">${escapeHTML(f.tag || f.label)}</span>`;
+            btn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                const card = getActiveTextCard();
+                if (!card) return;
+                const nextFont = f.key;
+                lastPreferredFontFamily = nextFont;
+                notifyTextPrefsChanged();
+                if ((card.fontFamily || 'Plus Jakarta Sans') !== nextFont) {
+                    const before = cloneCards(state.cards);
+                    card.fontFamily = nextFont;
+                    pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
+                    if (state.textSelection.editingId === card.id) syncInlineTextareaTransform();
+                    else renderInfiniteBoard();
+                    syncCardFormatToolbarUI(card);
+                    positionCardFormatToolbar();
+                    renderLiveOverlayNow();
+                    if (onScheduleSave) onScheduleSave();
+                }
+                fontMenu.classList.add('hidden');
+            });
+            fontMenu.appendChild(btn);
+        }
+    }
+
+    function renderOcrFontButtons() {
+        const row = document.getElementById('ocr-font-row');
+        if (!row) return;
+        row.innerHTML = '';
+        for (const f of TEXT_FONTS) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.dataset.ocrFont = f.key;
+            btn.className = `ocr-font-btn ${f.key === ocrSelectedFontFamily ? 'is-active' : ''}`;
+            btn.style.fontFamily = f.stack;
+            if (f.key === 'Caveat' || f.key === 'Kalam') btn.style.fontSize = '14.5px';
+            else if (f.key === 'JetBrains Mono') btn.style.fontSize = '11px';
+            btn.title = `${f.key} (${f.tag || f.label})`;
+            btn.textContent = f.label;
+            btn.addEventListener('click', () => {
+                ocrSelectedFontFamily = f.key;
+                lastPreferredFontFamily = f.key;
+                notifyTextPrefsChanged();
+                row.querySelectorAll('.ocr-font-btn').forEach((b) => {
+                    b.classList.toggle('is-active', b === btn);
+                });
+                const ta = document.getElementById('ocr-preview-textarea');
+                if (ta) ta.style.fontFamily = getTextFontStack(ocrSelectedFontFamily);
+            });
+            row.appendChild(btn);
+        }
+    }
+
+    function renderOcrColorSwatches() {
+        const wrap = document.getElementById('ocr-color-swatches');
+        if (!wrap) return;
+        wrap.innerHTML = '';
+
+        const colors = getFullTextColorOptions();
+        for (const col of colors) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.dataset.ocrColor = col;
+            if (col === 'ink-auto') {
+                btn.title = 'Colore Auto (adattivo allo sfondo)';
+                btn.className = 'palette-swatch swatch-auto';
+            } else {
+                btn.title = col.toUpperCase();
+                btn.className = 'palette-swatch';
+                btn.style.background = col;
+            }
+            btn.addEventListener('click', () => {
+                ocrSelectedTextColor = col;
+                lastPreferredTextColor = col;
+                notifyTextPrefsChanged();
+                syncOcrColorUI();
+            });
+            wrap.appendChild(btn);
+        }
+
+        const customLabel = document.createElement('label');
+        customLabel.className = 'text-color-custom-label';
+        customLabel.title = 'Colore personalizzato';
+        const customInp = document.createElement('input');
+        customInp.type = 'color';
+        customInp.id = 'ocr-custom-color-input';
+        customInp.value = '#7dd3fc';
+        customInp.addEventListener('input', (ev) => {
+            ocrSelectedTextColor = ev.target.value || 'ink-auto';
+            lastPreferredTextColor = ocrSelectedTextColor;
+            notifyTextPrefsChanged();
+            syncOcrColorUI();
+        });
+        customLabel.appendChild(customInp);
+        wrap.appendChild(customLabel);
+
+        syncOcrColorUI();
+    }
 
     // Singolo editor trasparente riutilizzabile + barra wikilinks per testo selezionato
     let inlineTextareaEl = null;
@@ -799,8 +1017,8 @@ export function createBoardController({
             wy: customOpts.wy !== undefined ? customOpts.wy : state.cam.y - 24,
             width,
             fontSize,
-            fontFamily: customOpts.fontFamily || 'Plus Jakarta Sans',
-            textColor: customOpts.textColor || 'ink-auto',
+            fontFamily: customOpts.fontFamily || lastPreferredFontFamily || 'Plus Jakarta Sans',
+            textColor: customOpts.textColor || lastPreferredTextColor || 'ink-auto',
             text: customOpts.text || ''
         };
         state.cards.push(newCard);
@@ -860,6 +1078,10 @@ export function createBoardController({
         // Previene il blur del textarea quando si toccano i controlli di formattazione
         cardFormatToolbar.addEventListener('pointerdown', (ev) => {
             ev.stopPropagation();
+            if (ev.target && ev.target.tagName === 'INPUT') {
+                suppressInlineBlur = true;
+                return;
+            }
             ev.preventDefault();
         });
 
@@ -878,27 +1100,9 @@ export function createBoardController({
                 ev.stopPropagation();
                 ev.preventDefault();
             });
-            fontMenu.querySelectorAll('[data-card-font]').forEach((opt) => {
-                opt.addEventListener('click', (ev) => {
-                    ev.stopPropagation();
-                    const card = getActiveTextCard();
-                    if (!card) return;
-                    const nextFont = opt.dataset.cardFont || 'Plus Jakarta Sans';
-                    if ((card.fontFamily || 'Plus Jakarta Sans') !== nextFont) {
-                        const before = cloneCards(state.cards);
-                        card.fontFamily = nextFont;
-                        pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
-                        if (state.textSelection.editingId === card.id) syncInlineTextareaTransform();
-                        else renderInfiniteBoard();
-                        syncCardFormatToolbarUI(card);
-                        positionCardFormatToolbar();
-                        renderLiveOverlayNow();
-                        if (onScheduleSave) onScheduleSave();
-                    }
-                    fontMenu.classList.add('hidden');
-                });
-            });
+            renderCardFontMenu();
         }
+        renderCardColorSwatches();
 
         if (fontBtn && fontMenu) {
             fontBtn.addEventListener('click', (ev) => {
@@ -912,10 +1116,11 @@ export function createBoardController({
                 const barRect = cardFormatToolbar.getBoundingClientRect();
                 const wsRect = workspaceEl.getBoundingClientRect();
                 fontMenu.classList.remove('hidden');
-                const menuW = fontMenu.offsetWidth || 180;
+                const menuW = fontMenu.offsetWidth || 236;
+                const menuH = Math.min(290, fontMenu.offsetHeight || 260);
                 const left = Math.max(12, Math.min(infW - menuW - 12, barRect.left - wsRect.left));
                 let top = (barRect.bottom - wsRect.top) + 6;
-                if (top + 190 > infH) top = Math.max(60, (barRect.top - wsRect.top) - 196);
+                if (top + menuH > infH - 12) top = Math.max(60, (barRect.top - wsRect.top) - menuH - 6);
                 fontMenu.style.left = `${left}px`;
                 fontMenu.style.top = `${top}px`;
             });
@@ -1031,22 +1236,6 @@ export function createBoardController({
                 sizeMenu.style.top = `${top}px`;
             });
         }
-
-        cardFormatToolbar.querySelectorAll('[data-card-color]').forEach((btn) => {
-            btn.addEventListener('click', (ev) => {
-                ev.stopPropagation();
-                const card = getActiveTextCard();
-                if (!card) return;
-                const nextColor = btn.dataset.cardColor || 'ink-auto';
-                const before = cloneCards(state.cards);
-                card.textColor = nextColor;
-                pushHistory({ type: 'cards_change', before, after: cloneCards(state.cards) });
-                if (state.textSelection.editingId === card.id) syncInlineTextareaTransform();
-                else renderInfiniteBoard();
-                syncCardFormatToolbarUI(card);
-                if (onScheduleSave) onScheduleSave();
-            });
-        });
 
         cardFormatToolbar.querySelectorAll('[data-card-insert]').forEach((btn) => {
             btn.addEventListener('click', (ev) => {
@@ -1835,7 +2024,8 @@ export function createBoardController({
         ocrPendingContext = { ...context, engine, fallbackUsed };
         if (!preserveStyle) {
             ocrSelectedFontSize = lastPreferredFontSize;
-            ocrSelectedFontFamily = 'Plus Jakarta Sans';
+            ocrSelectedFontFamily = lastPreferredFontFamily || 'Plus Jakarta Sans';
+            ocrSelectedTextColor = lastPreferredTextColor || 'ink-auto';
         }
         if (ocrResult?.outputMode) {
             ocrSelectedOutputMode = ocrResult.outputMode;
@@ -1851,11 +2041,15 @@ export function createBoardController({
         const ocrPrefs = appSt.ocrPrefs || {};
         const hasApiKey = Boolean(ocrPrefs.geminiApiKey && ocrPrefs.geminiApiKey.trim());
 
+        renderOcrFontButtons();
+        renderOcrColorSwatches();
+
         if (ta) {
             ta.value = recognizedText;
             ta.style.fontFamily = getTextFontStack(ocrSelectedFontFamily);
         }
         syncOcrFontSizeUI(ocrSelectedFontSize);
+        syncOcrColorUI();
 
         if (engEl) {
             engEl.textContent = engine === 'ai-vision' ? 'AI Vision' : 'OCR Locale';
@@ -2113,15 +2307,8 @@ export function createBoardController({
             });
         }
 
-        ocrPreviewModal.querySelectorAll('.ocr-font-btn').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                ocrSelectedFontFamily = btn.dataset.ocrFont || 'Plus Jakarta Sans';
-                ocrPreviewModal.querySelectorAll('.ocr-font-btn').forEach((b) => {
-                    b.classList.toggle('is-active', b === btn);
-                });
-                if (ta) ta.style.fontFamily = getTextFontStack(ocrSelectedFontFamily);
-            });
-        });
+        renderOcrFontButtons();
+        renderOcrColorSwatches();
 
         // 1. Sostituisci tratti -> testo libero diretto su canvas (zero riquadro, singolo Undo/Redo)
         if (replaceBtn) {
@@ -2144,6 +2331,9 @@ export function createBoardController({
                 }
 
                 lastPreferredFontSize = ocrSelectedFontSize;
+                lastPreferredFontFamily = ocrSelectedFontFamily;
+                lastPreferredTextColor = ocrSelectedTextColor || 'ink-auto';
+                notifyTextPrefsChanged();
                 const baseW = Math.max(220, Math.min(540, Math.round((bbox.maxX - bbox.minX) + 40)));
                 const textW = computeAutoExpandedWidth(baseW, ocrSelectedFontSize);
                 addTextCard({
@@ -2152,7 +2342,7 @@ export function createBoardController({
                     width: textW,
                     fontSize: ocrSelectedFontSize,
                     fontFamily: ocrSelectedFontFamily,
-                    textColor: 'ink-auto',
+                    textColor: ocrSelectedTextColor || 'ink-auto',
                     text: finalText,
                     recordHistory: false,
                     focusNew: false
@@ -2183,6 +2373,9 @@ export function createBoardController({
                 }
                 const { bbox } = ocrPendingContext;
                 lastPreferredFontSize = ocrSelectedFontSize;
+                lastPreferredFontFamily = ocrSelectedFontFamily;
+                lastPreferredTextColor = ocrSelectedTextColor || 'ink-auto';
+                notifyTextPrefsChanged();
                 const baseW = Math.max(220, Math.min(540, Math.round((bbox.maxX - bbox.minX) + 40)));
                 const textW = computeAutoExpandedWidth(baseW, ocrSelectedFontSize);
                 addTextCard({
@@ -2191,7 +2384,7 @@ export function createBoardController({
                     width: textW,
                     fontSize: ocrSelectedFontSize,
                     fontFamily: ocrSelectedFontFamily,
-                    textColor: 'ink-auto',
+                    textColor: ocrSelectedTextColor || 'ink-auto',
                     text: finalText,
                     recordHistory: true,
                     focusNew: false
@@ -2863,7 +3056,8 @@ export function createBoardController({
 
         for (const imgObj of state.images) {
             const el = document.createElement('div');
-            el.className = `spatial-image-item ${state.imageEditMode ? 'is-editable' : ''}`;
+            const isTransparentPdf = Boolean(imgObj.transparentBg || String(imgObj.id || '').startsWith('img_pdf_'));
+            el.className = `spatial-image-item ${isTransparentPdf ? 'is-transparent-pdf' : ''} ${state.imageEditMode ? 'is-editable' : ''}`;
             el.style.width = `${imgObj.width}px`;
             el.style.height = `${imgObj.height}px`;
             el.dataset.imgId = imgObj.id;
@@ -3148,6 +3342,9 @@ export function createBoardController({
             });
             grid.appendChild(addBtn);
         }
+
+        renderCardColorSwatches();
+        renderOcrColorSwatches();
     }
 
     function initColorPickerEvents() {
@@ -3350,6 +3547,18 @@ export function createBoardController({
         setGridStyle,
         setSnapDelay,
         setCustomPalette,
+        setTextPrefs: ({ fontFamily, textColor } = {}) => {
+            if (fontFamily && TEXT_FONTS.some((f) => f.key === fontFamily)) {
+                lastPreferredFontFamily = fontFamily;
+                ocrSelectedFontFamily = fontFamily;
+            }
+            if (textColor && typeof textColor === 'string') {
+                lastPreferredTextColor = textColor;
+                ocrSelectedTextColor = textColor;
+            }
+            renderOcrFontButtons();
+            renderOcrColorSwatches();
+        },
         setPickerTarget,
         undo,
         redo,

@@ -84,12 +84,29 @@ export const DEFAULT_PALETTE = [
     '#fb7185'
 ];
 
+export const EXTENDED_INK_COLORS = [
+    '#7dd3fc',
+    '#38bdf8',
+    '#818cf8',
+    '#c084fc',
+    '#2dd4bf',
+    '#4ade80',
+    '#fbbf24',
+    '#fb923c',
+    '#fb7185',
+    '#f8fafc',
+    '#94a3b8'
+];
+
 export const TEXT_FONTS = [
-    { key: 'Plus Jakarta Sans', label: 'Jakarta', stack: '"Plus Jakarta Sans", "Inter", -apple-system, sans-serif' },
-    { key: 'Caveat', label: 'Caveat', stack: '"Caveat", cursive' },
-    { key: 'JetBrains Mono', label: 'Mono', stack: '"JetBrains Mono", monospace' },
-    { key: 'Lora', label: 'Lora', stack: '"Lora", Georgia, serif' },
-    { key: 'Space Grotesk', label: 'Grotesk', stack: '"Space Grotesk", "Inter", sans-serif' }
+    { key: 'Plus Jakarta Sans', label: 'Jakarta', tag: 'Sans pulito', stack: '"Plus Jakarta Sans", "Inter", -apple-system, sans-serif' },
+    { key: 'Inter', label: 'Inter', tag: 'Sans UI', stack: '"Inter", -apple-system, BlinkMacSystemFont, sans-serif' },
+    { key: 'JetBrains Mono', label: 'Mono', tag: 'Tecnico', stack: '"JetBrains Mono", monospace' },
+    { key: 'Space Grotesk', label: 'Grotesk', tag: 'Geometrico', stack: '"Space Grotesk", "Inter", sans-serif' },
+    { key: 'Lora', label: 'Lora', tag: 'Serif', stack: '"Lora", Georgia, serif' },
+    { key: 'Merriweather', label: 'Merriweather', tag: 'Serif editoriale', stack: '"Merriweather", Georgia, serif' },
+    { key: 'Caveat', label: 'Caveat', tag: 'Appunti', stack: '"Caveat", cursive' },
+    { key: 'Kalam', label: 'Kalam', tag: 'Handwriting', stack: '"Kalam", "Caveat", cursive' }
 ];
 
 export function getTextFontStack(fontFamily) {
@@ -101,7 +118,7 @@ export function getCanvasFontSpec(fontFamily, fontSize = 16, scale = 1) {
     const key = TEXT_FONTS.some((f) => f.key === fontFamily) ? fontFamily : 'Plus Jakarta Sans';
     const px = fontSize * scale;
     let weight = fontSize >= 20 ? 600 : 400;
-    if (key === 'Caveat') weight = fontSize >= 20 ? 700 : 500;
+    if (key === 'Caveat' || key === 'Kalam') weight = fontSize >= 20 ? 700 : 400;
     const stack = getTextFontStack(key);
     return `${weight} ${px}px ${stack}`;
 }

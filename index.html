@@ -11,7 +11,7 @@
     <link rel="manifest" href="./manifest.json">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@500;700&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Lora:wght@400;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@400;600;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@500;700&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Kalam:wght@400;700&family=Lora:wght@400;600&family=Merriweather:wght@400;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@400;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="./css/styles.css">
 </head>
 <body>
@@ -276,14 +276,7 @@
                             <button id="btn-card-size-inc" type="button" title="Aumenta dimensione carattere" class="word-size-step-btn font-mono-code">+</button>
                         </div>
                         <span class="header-divider"></span>
-                        <div class="flex items-center gap-1-5">
-                            <button type="button" data-card-color="ink-auto" title="Colore Auto (adattivo allo sfondo)" class="palette-swatch swatch-auto fmt-color-btn is-active"></button>
-                            <button type="button" data-card-color="#7dd3fc" title="Ciano Aether" class="palette-swatch fmt-color-btn" style="background:#7dd3fc;"></button>
-                            <button type="button" data-card-color="#c084fc" title="Viola Synapsis" class="palette-swatch fmt-color-btn" style="background:#c084fc;"></button>
-                            <button type="button" data-card-color="#2dd4bf" title="Verde Abyss" class="palette-swatch fmt-color-btn" style="background:#2dd4bf;"></button>
-                            <button type="button" data-card-color="#fbbf24" title="Ambra Solaris" class="palette-swatch fmt-color-btn" style="background:#fbbf24;"></button>
-                            <button type="button" data-card-color="#fb7185" title="Rosa Singularity" class="palette-swatch fmt-color-btn" style="background:#fb7185;"></button>
-                        </div>
+                        <div id="card-color-swatches" class="card-color-swatches flex items-center gap-1-5"></div>
                         <span class="header-divider"></span>
                         <div class="flex items-center gap-1">
                             <button type="button" data-card-insert="bullet" title="Inserisci/rimuovi elenco puntato" class="fmt-action-btn">
@@ -314,24 +307,8 @@
                         </div>
                     </div>
 
-                    <!-- Popover Anteprima 5 Font Complementari -->
-                    <div id="card-font-menu" class="hidden liquid-glass">
-                        <button type="button" data-card-font="Plus Jakarta Sans" class="font-option-btn is-active" style="font-family:'Plus Jakarta Sans',sans-serif;">
-                            <span>Plus Jakarta Sans</span><span class="font-option-tag">Editoriale</span>
-                        </button>
-                        <button type="button" data-card-font="Caveat" class="font-option-btn" style="font-family:'Caveat',cursive;font-size:16px;">
-                            <span>Caveat</span><span class="font-option-tag">Calligrafico</span>
-                        </button>
-                        <button type="button" data-card-font="JetBrains Mono" class="font-option-btn" style="font-family:'JetBrains Mono',monospace;font-size:12px;">
-                            <span>JetBrains Mono</span><span class="font-option-tag">Codice</span>
-                        </button>
-                        <button type="button" data-card-font="Lora" class="font-option-btn" style="font-family:'Lora',serif;">
-                            <span>Lora</span><span class="font-option-tag">Serif</span>
-                        </button>
-                        <button type="button" data-card-font="Space Grotesk" class="font-option-btn" style="font-family:'Space Grotesk',sans-serif;">
-                            <span>Space Grotesk</span><span class="font-option-tag">Sci-Fi</span>
-                        </button>
-                    </div>
+                    <!-- Popover Anteprima Multi-Font (popolato da TEXT_FONTS) -->
+                    <div id="card-font-menu" class="hidden liquid-glass"></div>
 
                     <!-- Popover Scala Dimensioni Carattere Stile Word (8–200) -->
                     <div id="card-size-menu" class="hidden liquid-glass word-size-menu">
@@ -697,14 +674,16 @@
             <textarea id="ocr-preview-textarea" rows="5" placeholder="Nessun testo riconosciuto: puoi scriverlo o correggerlo qui..."
                 class="ocr-textarea w-full rounded-2xl bg-glass-5 border-15 p-3-5 text-white focus-border select-text"></textarea>
 
-            <!-- Selettore Rapido Multi-Font Anteprima OCR -->
+            <!-- Selettore Rapido Multi-Font Anteprima OCR (popolato da TEXT_FONTS) -->
             <div class="flex flex-wrap items-center gap-1-5">
                 <span class="text-10 font-mono-code text-slate-400 mr-1">FONT:</span>
-                <button type="button" data-ocr-font="Plus Jakarta Sans" class="ocr-font-btn is-active" style="font-family:'Plus Jakarta Sans',sans-serif;">Jakarta</button>
-                <button type="button" data-ocr-font="Caveat" class="ocr-font-btn" style="font-family:'Caveat',cursive;font-size:15px;">Caveat</button>
-                <button type="button" data-ocr-font="JetBrains Mono" class="ocr-font-btn" style="font-family:'JetBrains Mono',monospace;font-size:11px;">Mono</button>
-                <button type="button" data-ocr-font="Lora" class="ocr-font-btn" style="font-family:'Lora',serif;">Lora</button>
-                <button type="button" data-ocr-font="Space Grotesk" class="ocr-font-btn" style="font-family:'Space Grotesk',sans-serif;">Grotesk</button>
+                <div id="ocr-font-row" class="flex flex-wrap items-center gap-1-5"></div>
+            </div>
+
+            <!-- Selettore Colore Completo (Palette Penna + ink-auto + personalizzato) -->
+            <div class="flex flex-wrap items-center gap-1-5">
+                <span class="text-10 font-mono-code text-slate-400 mr-1">COLORE:</span>
+                <div id="ocr-color-swatches" class="flex flex-wrap items-center gap-1-5"></div>
             </div>
 
             <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -968,13 +947,33 @@
                             <span class="text-xs font-semibold text-white">Sfondo trasparente</span>
                             <span class="pdf-render-tag font-mono-code">Raster pulito</span>
                         </div>
-                        <p class="text-10 text-slate-300 leading-snug">Rimuove il bianco (lum &gt; 235) per appoggiare scansioni e schemi sulla griglia.</p>
+                        <p class="text-10 text-slate-300 leading-snug">Rimuove il bianco (soglia regolabile) per appoggiare scansioni e schemi sulla griglia.</p>
                     </button>
                 </div>
-                <label id="pdf-adapt-dark-row" class="flex items-center justify-between gap-2 px-3 py-1-5 rounded-xl bg-glass-4 border-1 cursor-pointer">
-                    <span class="text-10 text-slate-300">Adatta inchiostro nero allo sfondo scuro (per pagine raster/scansioni)</span>
-                    <input type="checkbox" id="pdf-adapt-dark-ink" class="ocr-toggle-checkbox">
-                </label>
+                <div class="pdf-clean-controls rounded-2xl bg-glass-4 border-1 p-2-5 flex flex-col gap-2">
+                    <div class="flex items-center gap-3">
+                        <div id="pdf-preview-stage" class="pdf-preview-stage flex-shrink-0" title="Anteprima rimozione sfondo (pag. 1)">
+                            <canvas id="pdf-preview-canvas"></canvas>
+                        </div>
+                        <div class="flex-1 min-w-0 flex flex-col gap-2">
+                            <div>
+                                <div class="flex items-center justify-between gap-2 mb-1">
+                                    <label for="pdf-white-threshold" class="text-10 font-mono-code text-slate-300">Soglia rimozione bianco</label>
+                                    <span id="pdf-white-threshold-val" class="text-10 font-mono-code accent-text font-semibold">220</span>
+                                </div>
+                                <input type="range" id="pdf-white-threshold" min="140" max="250" step="1" value="220" class="w-full">
+                                <div class="flex justify-between text-9 font-mono-code text-slate-500 mt-0-5">
+                                    <span>Aggressiva (140)</span>
+                                    <span>Delicata (250)</span>
+                                </div>
+                            </div>
+                            <label id="pdf-adapt-dark-row" class="flex items-center justify-between gap-2 cursor-pointer">
+                                <span class="text-10 text-slate-300 leading-tight">Adatta inchiostro nero a sfondo scuro</span>
+                                <input type="checkbox" id="pdf-adapt-dark-ink" class="ocr-toggle-checkbox">
+                            </label>
+                        </div>
+                    </div>
+                </div>
             </div>
 
             <div class="space-y-2 pt-1 border-t-10">

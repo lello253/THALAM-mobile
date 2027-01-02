@@ -6,7 +6,6 @@
 import { finalizeStrokeBounds } from './ink-engine.js';
 
 let _pdfjsPromise = null;
-let _webpSupported = null;
 
 // Costanti DrawOPS usate internamente da pdfjs-dist v6 in constructPath
 const DRAW_OP_MOVE_TO = 0;
@@ -30,27 +29,12 @@ async function loadPdfJs() {
     return _pdfjsPromise;
 }
 
-function isWebpEncodingSupported() {
-    if (_webpSupported !== null) return _webpSupported;
-    try {
-        const c = document.createElement('canvas');
-        c.width = 2;
-        c.height = 2;
-        const url = c.toDataURL('image/webp', 0.8);
-        _webpSupported = typeof url === 'string' && url.startsWith('data:image/webp');
-    } catch {
-        _webpSupported = false;
-    }
-    return _webpSupported;
-}
-
-function encodeCanvasTransparent(canvas, quality = 0.82) {
-    if (isWebpEncodingSupported()) {
-        const webp = canvas.toDataURL('image/webp', quality);
-        if (webp && webp.startsWith('data:image/webp')) {
-            return { dataUrl: webp, mime: 'image/webp' };
-        }
-    }
+/**
+ * Usa sempre image/png per immagini con sfondo trasparente: su alcune Android WebView
+ * image/webp da canvas può perdere o premoltiplicare male il canale alpha,
+ * mentre PNG garantisce trasparenza lossless al 100% e comprime benissimo le aree vuote (0,0,0,0).
+ */
+function encodeCanvasTransparentPng(canvas) {
     return { dataUrl: canvas.toDataURL('image/png'), mime: 'image/png' };
 }
 
@@ -113,7 +97,7 @@ export function parsePageRangeExpression(rawExpr, totalPages) {
 }
 
 // ----------------------------------------------------------------------------
-// APERTURA DOCUMENTO PDF & MINIATURE ANTEPRIMA
+// APERTURA DOCUMENTO PDF, MINIATURE & ANTEPRIMA RIMOZIONE BIANCO LIVE
 // ----------------------------------------------------------------------------
 export async function openPdfDocument(file) {
     if (!file) throw new Error('Nessun file PDF selezionato.');
@@ -174,6 +158,162 @@ export async function renderPdfPageThumbnail(pdfDoc, pageNum, maxWidth = 120) {
     } finally {
         try { page.cleanup(); } catch {}
     }
+}
+
+/**
+ * Rasterizza la pagina 1 in un ImageData grezzo riutilizzabile per l'anteprima
+ * live dello slider "Soglia rimozione bianco" a 60fps senza ri-eseguire pdf.js.
+ */
+export async function capturePdfPageRawImageData(pdfDoc, pageNum = 1, maxWidth = 360) {
+    const page = await pdfDoc.getPage(pageNum);
+    try {
+        const vp1 = page.getViewport({ scale: 1 });
+        const scale = Math.max(0.25, Math.min(1.0, maxWidth / Math.max(1, vp1.width)));
+        const viewport = page.getViewport({ scale });
+
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(viewport.width));
+        canvas.height = Math.max(1, Math.round(viewport.height));
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        await page.render({ canvasContext: ctx, viewport }).promise;
+        const rawImageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        canvas.width = 0;
+        canvas.height = 0;
+        return rawImageData;
+    } finally {
+        try { page.cleanup(); } catch {}
+    }
+}
+
+/**
+ * Applica rimozione aggressiva ma pulita dello sfondo bianco/grigio chiaro/carta avorio
+ * su un buffer ImageData RGBA, azzerando i pixel trasparenti (0,0,0,0) per evitare
+ * aloni bianchi e ridurre drasticamente il peso del PNG trasparente.
+ */
+export function applyWhiteRemovalToImageData(srcImageData, {
+    whiteThreshold = 220,
+    adaptDarkInk = false,
+    stripEdgeBorderPx = 3
+} = {}) {
+    const width = srcImageData.width;
+    const height = srcImageData.height;
+    const src = srcImageData.data;
+    const out = new Uint8ClampedArray(src.length);
+
+    const thr = clamp(Math.round(Number(whiteThreshold) || 220), 120, 252);
+    const featherBand = 34;
+    const softStart = Math.max(90, thr - featherBand);
+
+    for (let y = 0; y < height; y++) {
+        const isOuterEdge = stripEdgeBorderPx > 0 && (
+            y < stripEdgeBorderPx || y >= height - stripEdgeBorderPx
+        );
+        const rowOff = y * width;
+
+        for (let x = 0; x < width; x++) {
+            const idx = (rowOff + x) * 4;
+            const r = src[idx];
+            const g = src[idx + 1];
+            const b = src[idx + 2];
+            const a = src[idx + 3];
+
+            if (a < 8) {
+                out[idx] = 0;
+                out[idx + 1] = 0;
+                out[idx + 2] = 0;
+                out[idx + 3] = 0;
+                continue;
+            }
+
+            const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            const maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+            const minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+            const chroma = maxC - minC;
+
+            const onBorder = isOuterEdge || (
+                stripEdgeBorderPx > 0 && (x < stripEdgeBorderPx || x >= width - stripEdgeBorderPx)
+            );
+
+            // Rimuove cornici/ombre leggere lungo il bordo esterno del foglio PDF
+            if (onBorder && lum > 145 && chroma < 38) {
+                out[idx] = 0;
+                out[idx + 1] = 0;
+                out[idx + 2] = 0;
+                out[idx + 3] = 0;
+                continue;
+            }
+
+            // Rimuove sfondo bianco, grigio chiarissimo e carta leggermente avorio/giallina/azzurrina
+            const isBrightBackground =
+                (lum >= thr && chroma < 56) ||
+                (minC >= thr - 6) ||
+                (lum >= Math.min(250, thr + 12) && chroma < 78);
+
+            if (isBrightBackground) {
+                out[idx] = 0;
+                out[idx + 1] = 0;
+                out[idx + 2] = 0;
+                out[idx + 3] = 0;
+                continue;
+            }
+
+            // Sfumatura anti-aliasing morbida sui bordi dell'inchiostro (zero aloni bianchi)
+            if (lum > softStart && chroma < 52) {
+                const ratio = clamp((thr - lum) / featherBand, 0, 1);
+                const nextAlpha = Math.round(ratio * ratio * 255);
+                if (nextAlpha < 10) {
+                    out[idx] = 0;
+                    out[idx + 1] = 0;
+                    out[idx + 2] = 0;
+                    out[idx + 3] = 0;
+                    continue;
+                }
+                if (adaptDarkInk) {
+                    out[idx] = 226;
+                    out[idx + 1] = 232;
+                    out[idx + 2] = 240;
+                    out[idx + 3] = nextAlpha;
+                } else {
+                    // Scurisce leggermente il bordo per evitare frange biancastre su fondi scuri
+                    out[idx] = Math.round(r * 0.72);
+                    out[idx + 1] = Math.round(g * 0.72);
+                    out[idx + 2] = Math.round(b * 0.72);
+                    out[idx + 3] = nextAlpha;
+                }
+                continue;
+            }
+
+            // Inchiostro / contenuto reale mantenuto opaco e nitido
+            if (adaptDarkInk && lum < 128 && chroma < 38) {
+                // Su temi scuri (Ossidiana/Ardesia) converte nero/grigio scuro in bianco morbido nitido
+                const inv = clamp(Math.round(246 - lum * 0.58), 172, 248);
+                out[idx] = inv;
+                out[idx + 1] = clamp(inv + 3, 0, 255);
+                out[idx + 2] = clamp(inv + 7, 0, 255);
+                out[idx + 3] = 255;
+            } else {
+                out[idx] = r;
+                out[idx + 1] = g;
+                out[idx + 2] = b;
+                out[idx + 3] = 255;
+            }
+        }
+    }
+
+    return new ImageData(out, width, height);
+}
+
+export function renderTransparentPreviewToCanvas(rawImageData, targetCanvas, options = {}) {
+    if (!rawImageData || !targetCanvas) return;
+    targetCanvas.width = rawImageData.width;
+    targetCanvas.height = rawImageData.height;
+    const ctx = targetCanvas.getContext('2d');
+    const processed = applyWhiteRemovalToImageData(rawImageData, options);
+    ctx.clearRect(0, 0, targetCanvas.width, targetCanvas.height);
+    ctx.putImageData(processed, 0, 0);
 }
 
 // ----------------------------------------------------------------------------
@@ -266,7 +406,7 @@ function classifyPdfRgbForThalam(rgb) {
     const chroma = Math.max(r, g, b) - Math.min(r, g, b);
 
     // Scarta bianco/quasi-bianco (sfondi pagina o maschere bianche del PDF)
-    if (lum > 238 && chroma < 20) {
+    if (lum > 234 && chroma < 24) {
         return { skip: true, color: '#ffffff' };
     }
     // Nero o grigio molto scuro neutro -> 'ink-auto' (si adatta a Ossidiana e Carta Bianca!)
@@ -421,6 +561,7 @@ async function extractPageVectorsAndText(page, OPS, pageWx, pageWy, displayWidth
 
     const strokes = [];
     const MAX_STROKES_PER_PAGE = 3500;
+    let embeddedImageCount = 0;
 
     // 1. Estrai tracciati vettoriali da page.getOperatorList()
     const opList = await page.getOperatorList();
@@ -461,6 +602,14 @@ async function extractPageVectorsAndText(page, OPS, pageWx, pageWy, displayWidth
         OPS.closeFillStroke,
         OPS.closeEOFillStroke
     ]);
+    const IMAGE_PAINT_OPS = new Set([
+        OPS.paintImageXObject,
+        OPS.paintInlineImageXObject,
+        OPS.paintImageMaskXObject,
+        OPS.paintImageXObjectRepeat,
+        OPS.paintImageMaskXObjectRepeat,
+        OPS.paintJpegXObject
+    ].filter((v) => v !== undefined));
 
     const pushThalamStroke = (points, { color, size, isHighlighter, isSnapped }) => {
         if (strokes.length >= MAX_STROKES_PER_PAGE) return;
@@ -485,6 +634,10 @@ async function extractPageVectorsAndText(page, OPS, pageWx, pageWy, displayWidth
         const fn = fnArray[i];
         const args = argsArray[i];
 
+        if (IMAGE_PAINT_OPS.has(fn)) {
+            embeddedImageCount += 1;
+            continue;
+        }
         if (fn === OPS.save) {
             stateStack.push(cloneGState(gState));
             continue;
@@ -582,7 +735,6 @@ async function extractPageVectorsAndText(page, OPS, pageWx, pageWy, displayWidth
                     const size = isHL ? clamp(worldLW / 3.2, 1.8, 16) : clamp(worldLW, 1.1, 14);
                     for (const sp of subpaths) {
                         const bb = getPointsBBox(sp.points);
-                        // Ignora cornici gigantesche identiche al bordo pagina
                         if (bb.w > displayWidth * 0.96 && bb.h > worldH * 0.96 && sp.closed && sp.points.length <= 6) {
                             continue;
                         }
@@ -597,19 +749,17 @@ async function extractPageVectorsAndText(page, OPS, pageWx, pageWy, displayWidth
                 }
             }
 
-            // Tracciati disegnati solo con fill() (es. appunti calligrafici GoodNotes/Samsung/Apple Notes o evidenziatori)
+            // Tracciati disegnati solo con fill() (es. inchiostro calligrafico / evidenziatori)
             if (isFilled && !isStroked && gState.fillAlpha >= 0.06) {
                 const colInfo = classifyPdfRgbForThalam(gState.fillRgb);
                 if (!colInfo.skip) {
                     const isHL = gState.fillAlpha < 0.68;
                     for (const sp of subpaths) {
                         const bb = getPointsBBox(sp.points);
-                        // Scarta rettangoli di sfondo pagina
                         if (bb.w > displayWidth * 0.82 && bb.h > worldH * 0.82) continue;
                         if (bb.w < 1.2 && bb.h < 1.2) continue;
 
                         if (isHL && bb.w > bb.h * 2.2 && bb.h <= 46) {
-                            // Evidenziatore orizzontale rettangolare -> tratto evidenziatore pulito sulla linea centrale
                             const midY = (bb.minY + bb.maxY) * 0.5;
                             pushThalamStroke(
                                 [{ x: bb.minX, y: midY }, { x: bb.maxX, y: midY }],
@@ -621,7 +771,6 @@ async function extractPageVectorsAndText(page, OPS, pageWx, pageWy, displayWidth
                                 }
                             );
                         } else {
-                            // Contorno di path riempito (es. inchiostro calligrafico / frecce / forme)
                             const estSize = isHL
                                 ? clamp(Math.min(bb.w, bb.h) / 3.2, 2.0, 14)
                                 : clamp(Math.min(bb.w, bb.h) * 0.28, 1.3, 2.8);
@@ -655,7 +804,6 @@ async function extractPageVectorsAndText(page, OPS, pageWx, pageWy, displayWidth
             const m = multiplyMatrix(baseCtm, tr);
             const fontSize = clamp(Math.round(Math.hypot(m[2], m[3]) || Math.hypot(m[0], m[1]) || 14), 10, 68);
             const worldWidth = Math.max(8, (Number(item.width) || 0) * worldScale);
-            // Nel PDF m[5] è la baseline: spostiamo in su di ~0.85 * fontSize per avere top-left THALAM
             const wx = m[4];
             const wy = m[5] - fontSize * 0.85;
 
@@ -669,14 +817,12 @@ async function extractPageVectorsAndText(page, OPS, pageWx, pageWy, displayWidth
             });
         }
 
-        // Ordina per riga (Y) e poi sinistra->destra (X)
         positioned.sort((a, b) => {
             const dy = a.wy - b.wy;
             if (Math.abs(dy) > Math.min(a.fontSize, b.fontSize) * 0.55) return dy;
             return a.wx - b.wx;
         });
 
-        // Unisci frammenti sulla stessa riga
         const lines = [];
         for (const it of positioned) {
             const lastLine = lines[lines.length - 1];
@@ -702,7 +848,6 @@ async function extractPageVectorsAndText(page, OPS, pageWx, pageWy, displayWidth
             }
         }
 
-        // Raggruppa righe consecutive in paragrafi modificabili
         const blocks = [];
         for (const ln of lines) {
             const cleanLine = ln.text.replace(/\s+/g, ' ').trim();
@@ -747,26 +892,26 @@ async function extractPageVectorsAndText(page, OPS, pageWx, pageWy, displayWidth
             });
         });
     } catch {
-        // se getTextContent fallisce su una pagina, proseguiamo comunque con i tratti
+        // prosegui comunque con i tratti
     }
 
     return {
         strokes,
         cards,
+        embeddedImageCount,
         worldW: displayWidth,
         worldH
     };
 }
 
 // ----------------------------------------------------------------------------
-// MODALITÀ 2: RASTER PULITO CON SFONDO TRASPARENTE (RIMOZIONE BIANCO)
+// MODALITÀ 2: RASTER PULITO CON SFONDO TRASPARENTE (PNG ALPHA LOSSLESS)
 // ----------------------------------------------------------------------------
 async function renderPageAsTransparentImage(page, pageWx, pageWy, {
-    maxPixelWidth = 1240,
-    maxPixelHeight = 1900,
+    maxPixelWidth = 1160,
+    maxPixelHeight = 1800,
     displayWidth = 720,
-    quality = 0.82,
-    whiteThreshold = 235,
+    whiteThreshold = 220,
     adaptDarkInk = false,
     batchTag = 'pdf',
     pageNum = 1,
@@ -777,7 +922,7 @@ async function renderPageAsTransparentImage(page, pageWx, pageWy, {
     const naturalH = Math.max(1, vp1.height);
     const aspect = naturalW / naturalH;
 
-    let renderScale = Math.min(2.0, maxPixelWidth / naturalW);
+    let renderScale = Math.min(1.9, maxPixelWidth / naturalW);
     if (naturalH * renderScale > maxPixelHeight) {
         renderScale = Math.min(renderScale, maxPixelHeight / naturalH);
     }
@@ -787,49 +932,24 @@ async function renderPageAsTransparentImage(page, pageWx, pageWy, {
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(viewport.width));
     canvas.height = Math.max(1, Math.round(viewport.height));
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const ctx = canvas.getContext('2d', { alpha: true, willReadFrequently: true });
 
-    // Render su bianco pulito per poi rimuovere con precisione il fondo chiaro + anti-aliasing morbido
+    // Render su bianco pulito per poi rimuovere con precisione tutto lo sfondo chiaro
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     await page.render({ canvasContext: ctx, viewport }).promise;
 
-    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const d = imgData.data;
-    const featherBand = 28;
-    const softStart = Math.max(160, whiteThreshold - featherBand);
+    const rawImgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const cleanedImgData = applyWhiteRemovalToImageData(rawImgData, {
+        whiteThreshold,
+        adaptDarkInk,
+        stripEdgeBorderPx: 3
+    });
 
-    for (let i = 0, len = d.length; i < len; i += 4) {
-        const r = d[i];
-        const g = d[i + 1];
-        const b = d[i + 2];
-        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        const maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
-        const minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
-        const chroma = maxC - minC;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.putImageData(cleanedImgData, 0, 0);
 
-        if (lum >= whiteThreshold && chroma < 26) {
-            d[i + 3] = 0;
-        } else if (lum > softStart && chroma < 26) {
-            const ratio = (whiteThreshold - lum) / featherBand;
-            d[i + 3] = clamp(Math.round(ratio * 255), 0, 255);
-            if (adaptDarkInk) {
-                d[i] = 226;
-                d[i + 1] = 232;
-                d[i + 2] = 240;
-            }
-        } else if (adaptDarkInk && lum < 110 && chroma < 34) {
-            // Su temi scuri (Ossidiana/Ardesia) converte inchiostro nero/grigio scuro in chiaro nitido
-            const inv = clamp(Math.round(244 - lum * 0.65), 165, 248);
-            d[i] = inv;
-            d[i + 1] = clamp(inv + 3, 0, 255);
-            d[i + 2] = clamp(inv + 7, 0, 255);
-        }
-    }
-
-    ctx.putImageData(imgData, 0, 0);
-
-    const encoded = encodeCanvasTransparent(canvas, quality);
+    const encoded = encodeCanvasTransparentPng(canvas);
     const bytes = estimateBase64Bytes(encoded.dataUrl);
 
     canvas.width = 0;
@@ -846,6 +966,7 @@ async function renderPageAsTransparentImage(page, pageWx, pageWy, {
             width: worldW,
             height: worldH,
             aspect,
+            transparentBg: true,
             dataUrl: encoded.dataUrl
         },
         bytes,
@@ -860,12 +981,11 @@ async function renderPageAsTransparentImage(page, pageWx, pageWy, {
 export async function importPdfPagesToBoard(pdfDoc, pageNumbers, options = {}) {
     const {
         mode = 'vector', // 'vector' | 'raster-transparent'
-        maxPixelWidth = 1240,
-        maxPixelHeight = 1900,
+        maxPixelWidth = 1160,
+        maxPixelHeight = 1800,
         displayWidth = 720,
         pageGap = 36,
-        quality = 0.82,
-        whiteThreshold = 235,
+        whiteThreshold = 220,
         adaptDarkInk = false,
         onProgress = null,
         signal = null
@@ -923,21 +1043,24 @@ export async function importPdfPagesToBoard(pdfDoc, pageNumbers, options = {}) {
                     pageNum
                 );
 
-                if (extracted.strokes.length > 0 || extracted.cards.length > 0) {
+                // Se il PDF contiene immagini raster incorporate senza reali tratti vettoriali
+                // (es. vecchi export PDF rasterizzati o scansioni), applica rimozione sfondo bianco trasparente!
+                const isImageBasedPage =
+                    (extracted.strokes.length === 0 && extracted.cards.length === 0) ||
+                    (extracted.embeddedImageCount > 0 && extracted.strokes.length < 6);
+
+                if (!isImageBasedPage) {
                     strokes.push(...extracted.strokes);
                     cards.push(...extracted.cards);
-                    // Stima leggera dei byte JSON aggiunti
                     totalBytes += extracted.strokes.reduce((acc, s) => acc + 90 + s.points.length * 18, 0);
                     totalBytes += extracted.cards.reduce((acc, c) => acc + 120 + (c.text || '').length * 2, 0);
                     if (i === 0) firstPageH = extracted.worldH;
                     cursorY += extracted.worldH + pageGap;
                 } else {
-                    // Fallback automatico trasparente se la pagina è una scansione senza vettori né testo
                     const rasterRes = await renderPageAsTransparentImage(page, pageWx, cursorY, {
                         maxPixelWidth,
                         maxPixelHeight,
                         displayWidth,
-                        quality,
                         whiteThreshold,
                         adaptDarkInk,
                         batchTag,
@@ -955,7 +1078,6 @@ export async function importPdfPagesToBoard(pdfDoc, pageNumbers, options = {}) {
                     maxPixelWidth,
                     maxPixelHeight,
                     displayWidth,
-                    quality,
                     whiteThreshold,
                     adaptDarkInk,
                     batchTag,
@@ -971,7 +1093,6 @@ export async function importPdfPagesToBoard(pdfDoc, pageNumbers, options = {}) {
             try { page.cleanup(); } catch {}
         }
 
-        // Cede un frame tra una pagina e l'altra per mantenere reattivo il tablet
         await new Promise((resolve) => setTimeout(resolve, 16));
     }
 

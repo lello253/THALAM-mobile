@@ -30,6 +30,8 @@ import {
     openPdfDocument,
     parsePageRangeExpression,
     renderPdfPageThumbnail,
+    capturePdfPageRawImageData,
+    renderTransparentPreviewToCanvas,
     importPdfPagesToBoard
 } from './pdf-import.js';
 import { createSplitReferenceController } from './split-reference.js';
@@ -65,6 +67,8 @@ const appState = {
     archiveSubareaFilter: 'ALL', // 'ALL' | '__NONE__' | subareaId
     snapDelayMs: 450,
     gridStyle: 'dots',
+    preferredFontFamily: 'Plus Jakarta Sans',
+    preferredTextColor: 'ink-auto',
     customPalette: [...DEFAULT_PALETTE],
     palette: { ...THEMES.aether },
     ocrPrefs: { geminiApiKey: '', useAiVision: false, modelId: '', availableModels: [] },
@@ -111,7 +115,9 @@ async function persistBoardPrefs() {
         paperTheme: appState.paperTheme,
         inputMode: appState.inputMode,
         dockSide: appState.dockSide,
-        isolatedLobe: appState.isolatedLobe
+        isolatedLobe: appState.isolatedLobe,
+        preferredFontFamily: appState.preferredFontFamily,
+        preferredTextColor: appState.preferredTextColor
     });
 }
 
@@ -744,7 +750,9 @@ function buildVaultBackupObject() {
             paperTheme: appState.paperTheme,
             inputMode: appState.inputMode,
             dockSide: appState.dockSide,
-            isolatedLobe: appState.isolatedLobe
+            isolatedLobe: appState.isolatedLobe,
+            preferredFontFamily: appState.preferredFontFamily,
+            preferredTextColor: appState.preferredTextColor
         },
         customPalette: appState.customPalette,
         neurons: backendNeurons
@@ -1150,6 +1158,8 @@ async function openPdfImportModalFromFile(file) {
         ...docHandle,
         mode: 'all',
         renderMode: 'vector', // 'vector' | 'raster-transparent'
+        whiteThreshold: 220,
+        previewRawImageData: null,
         pickedPages: new Set(Array.from({ length: docHandle.numPages }, (_, i) => i + 1)),
         thumbsLoaded: false,
         importing: false,
@@ -1167,13 +1177,18 @@ async function openPdfImportModalFromFile(file) {
     const progressFill = document.getElementById('pdf-progress-fill');
     const confirmBtn = document.getElementById('btn-pdf-import-confirm');
     const adaptDarkChk = document.getElementById('pdf-adapt-dark-ink');
+    const thrSlider = document.getElementById('pdf-white-threshold');
+    const thrVal = document.getElementById('pdf-white-threshold-val');
+    const previewStage = document.getElementById('pdf-preview-stage');
 
+    const isDarkPaper = appState.paperTheme === 'obsidian' || appState.paperTheme === 'slate';
     if (nameEl) nameEl.textContent = `${docHandle.fileName} · ${docHandle.numPages} ${docHandle.numPages === 1 ? 'pagina' : 'pagine'}`;
     if (titleInp) titleInp.value = docHandle.defaultTitle;
     if (rangeInp) rangeInp.value = `1-${Math.min(10, docHandle.numPages)}`;
-    if (adaptDarkChk) {
-        adaptDarkChk.checked = appState.paperTheme === 'obsidian' || appState.paperTheme === 'slate';
-    }
+    if (adaptDarkChk) adaptDarkChk.checked = isDarkPaper;
+    if (thrSlider) thrSlider.value = '220';
+    if (thrVal) thrVal.textContent = '220';
+    if (previewStage) previewStage.classList.toggle('is-light-grid', !isDarkPaper);
 
     if (lobeSel) {
         lobeSel.innerHTML = LOBE_ORDER.map((k) =>
@@ -1204,6 +1219,32 @@ async function openPdfImportModalFromFile(file) {
     setPdfImportMode('all');
 
     if (modal) modal.classList.remove('hidden');
+
+    // Carica in background il raw ImageData di pag. 1 per anteprima live a 60fps dello slider soglia
+    capturePdfPageRawImageData(session.pdfDoc, 1, 320).then((rawData) => {
+        if (pdfImportSession !== session || session.aborted) return;
+        session.previewRawImageData = rawData;
+        updatePdfWhiteRemovalPreview();
+    }).catch(() => {});
+}
+
+function updatePdfWhiteRemovalPreview() {
+    const session = pdfImportSession;
+    const canvasEl = document.getElementById('pdf-preview-canvas');
+    const thrSlider = document.getElementById('pdf-white-threshold');
+    const thrVal = document.getElementById('pdf-white-threshold-val');
+    const adaptDarkChk = document.getElementById('pdf-adapt-dark-ink');
+
+    const thr = thrSlider ? (parseInt(thrSlider.value, 10) || 220) : 220;
+    if (thrVal) thrVal.textContent = String(thr);
+    if (session) session.whiteThreshold = thr;
+
+    if (!session || !session.previewRawImageData || !canvasEl) return;
+    renderTransparentPreviewToCanvas(session.previewRawImageData, canvasEl, {
+        whiteThreshold: thr,
+        adaptDarkInk: adaptDarkChk ? Boolean(adaptDarkChk.checked) : false,
+        stripEdgeBorderPx: 2
+    });
 }
 
 function setPdfImportRenderMode(renderMode) {
@@ -1217,8 +1258,8 @@ function setPdfImportRenderMode(renderMode) {
     const footerHint = document.getElementById('pdf-import-footer-hint');
     if (footerHint) {
         footerHint.textContent = next === 'vector'
-            ? 'Estrazione vettoriale modificabile · fallback trasparente per scansioni'
-            : 'Sfondo trasparente (rimozione bianco > 235) · WebP/PNG pulito';
+            ? 'Estrazione vettoriale modificabile · fallback PNG trasparente se PDF immagine'
+            : 'PNG trasparente lossless · rimozione bianco/grigio con soglia regolabile';
     }
 }
 
@@ -1236,6 +1277,7 @@ async function executePdfImport() {
     const lobeSel = document.getElementById('pdf-import-lobe');
     const subSel = document.getElementById('pdf-import-subarea');
     const adaptDarkChk = document.getElementById('pdf-adapt-dark-ink');
+    const thrSlider = document.getElementById('pdf-white-threshold');
     const progressBox = document.getElementById('pdf-progress-box');
     const progressLbl = document.getElementById('pdf-progress-label');
     const progressSize = document.getElementById('pdf-progress-size');
@@ -1248,6 +1290,7 @@ async function executePdfImport() {
     const subareaId = rawSubId && getSubareasForLobe(lobe).some((s) => s.id === rawSubId) ? rawSubId : null;
     const renderMode = session.renderMode === 'raster-transparent' ? 'raster-transparent' : 'vector';
     const adaptDarkInk = adaptDarkChk ? Boolean(adaptDarkChk.checked) : false;
+    const whiteThreshold = thrSlider ? (parseInt(thrSlider.value, 10) || 220) : 220;
 
     session.importing = true;
     session.abortCtrl = new AbortController();
@@ -1260,12 +1303,11 @@ async function executePdfImport() {
     try {
         const result = await importPdfPagesToBoard(session.pdfDoc, pages, {
             mode: renderMode,
-            maxPixelWidth: 1240,
-            maxPixelHeight: 1900,
+            maxPixelWidth: 1160,
+            maxPixelHeight: 1800,
             displayWidth: 720,
             pageGap: 36,
-            quality: 0.82,
-            whiteThreshold: 235,
+            whiteThreshold,
             adaptDarkInk,
             signal: session.abortCtrl.signal,
             onProgress: ({ current, total, pageNum, totalBytes, strokeCount, cardCount }) => {
@@ -1273,7 +1315,7 @@ async function executePdfImport() {
                 if (progressLbl) {
                     progressLbl.textContent = renderMode === 'vector'
                         ? `Estrazione pag. ${current}/${total} (PDF #${pageNum}) — ${strokeCount} tratti · ${cardCount} testi`
-                        : `Raster trasparente ${current}/${total} (PDF #${pageNum})...`;
+                        : `Pulizia sfondo pag. ${current}/${total} (PDF #${pageNum})...`;
                 }
                 if (progressSize) progressSize.textContent = formatBytes(totalBytes);
                 if (progressFill) progressFill.style.width = `${pct}%`;
@@ -1310,11 +1352,16 @@ async function executePdfImport() {
         openExistingNeuron(newMem, newMem._mappedNodeCode || 'NODE', true);
 
         if (renderMode === 'vector') {
-            const parts = [];
-            if (newMem.strokes.length) parts.push(`${newMem.strokes.length} tratti`);
-            if (newMem.cards.length) parts.push(`${newMem.cards.length} testi`);
-            if (result.fallbackRasterPages > 0) parts.push(`${result.fallbackRasterPages} pag. trasparenti`);
-            showToast(`✓ PDF importato (${parts.join(' · ') || 'pronto'})`);
+            if (result.fallbackRasterPages > 0 && newMem.strokes.length === 0) {
+                showToast('PDF basato su immagine: applicata rimozione sfondo bianco');
+            } else if (result.fallbackRasterPages > 0) {
+                showToast(`PDF misto: ${newMem.strokes.length} tratti + ${result.fallbackRasterPages} pag. senza sfondo bianco`);
+            } else {
+                const parts = [];
+                if (newMem.strokes.length) parts.push(`${newMem.strokes.length} tratti`);
+                if (newMem.cards.length) parts.push(`${newMem.cards.length} testi`);
+                showToast(`✓ PDF vettoriale importato (${parts.join(' · ') || 'pronto'})`);
+            }
         } else {
             showToast(`✓ PDF trasparente (${newMem.images.length} pag. · ${formatBytes(result.totalBytes)})`);
         }
@@ -1423,6 +1470,18 @@ async function executeBackupImport(mode) {
             }
             if ('isolatedLobe' in parsed.boardPrefs) {
                 setIsolatedLobe(parsed.boardPrefs.isolatedLobe, { persist: false, silent: true });
+            }
+            if (parsed.boardPrefs.preferredFontFamily) {
+                appState.preferredFontFamily = parsed.boardPrefs.preferredFontFamily;
+            }
+            if (parsed.boardPrefs.preferredTextColor) {
+                appState.preferredTextColor = parsed.boardPrefs.preferredTextColor;
+            }
+            if (boardCtrl) {
+                boardCtrl.setTextPrefs({
+                    fontFamily: appState.preferredFontFamily,
+                    textColor: appState.preferredTextColor
+                });
             }
             await persistBoardPrefs();
         }
@@ -4130,6 +4189,10 @@ function bindUIEvents() {
             setPdfImportRenderMode(btn.dataset.pdfRenderMode || 'vector');
         });
     });
+    const pdfThrSlider = document.getElementById('pdf-white-threshold');
+    const pdfAdaptDark = document.getElementById('pdf-adapt-dark-ink');
+    if (pdfThrSlider) pdfThrSlider.addEventListener('input', updatePdfWhiteRemovalPreview);
+    if (pdfAdaptDark) pdfAdaptDark.addEventListener('change', updatePdfWhiteRemovalPreview);
     document.querySelectorAll('.pdf-mode-tab').forEach((btn) => {
         btn.addEventListener('click', () => setPdfImportMode(btn.dataset.pdfMode || 'all'));
     });
@@ -4520,6 +4583,18 @@ async function bootstrap() {
             appState.customPalette = nextPalette;
             if (ThalamDB.db) await ThalamDB.setMeta('custom_palette', nextPalette);
         },
+        onTextPrefsChange: async ({ fontFamily, textColor } = {}) => {
+            let changed = false;
+            if (fontFamily && appState.preferredFontFamily !== fontFamily) {
+                appState.preferredFontFamily = fontFamily;
+                changed = true;
+            }
+            if (textColor && appState.preferredTextColor !== textColor) {
+                appState.preferredTextColor = textColor;
+                changed = true;
+            }
+            if (changed) await persistBoardPrefs();
+        },
         onOcrModelResolved: async (resolvedModelId) => {
             const cleanId = String(resolvedModelId || '').trim();
             if (!cleanId || !appState.ocrPrefs.geminiApiKey) return;
@@ -4588,6 +4663,14 @@ async function bootstrap() {
         if (savedPrefs.isolatedLobe && LOBE_ORDER.includes(savedPrefs.isolatedLobe)) {
             appState.isolatedLobe = savedPrefs.isolatedLobe;
             brainEngine.setIsolatedLobe(appState.isolatedLobe);
+        }
+        if (savedPrefs.preferredFontFamily || savedPrefs.preferredTextColor) {
+            if (savedPrefs.preferredFontFamily) appState.preferredFontFamily = savedPrefs.preferredFontFamily;
+            if (savedPrefs.preferredTextColor) appState.preferredTextColor = savedPrefs.preferredTextColor;
+            boardCtrl.setTextPrefs({
+                fontFamily: appState.preferredFontFamily,
+                textColor: appState.preferredTextColor
+            });
         }
     } else {
         updateInputModeUI();

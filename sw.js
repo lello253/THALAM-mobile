@@ -1,4 +1,4 @@
-const CACHE_NAME = 'thalam-vault-v28';
+const CACHE_NAME = 'thalam-vault-v29';
 const NETWORK_TIMEOUT_MS = 2500;
 
 const ASSETS_TO_CACHE = [

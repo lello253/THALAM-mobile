@@ -63,18 +63,35 @@ async function readJsonFileFromData(path) {
     }
 }
 
+function normalizeNativeSnapshot(parsed) {
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.neurons)) {
+        return null;
+    }
+    const meta = parsed.meta && typeof parsed.meta === 'object' ? { ...parsed.meta } : {};
+    if (parsed.subareas && typeof parsed.subareas === 'object' && !meta.subareas) {
+        meta.subareas = parsed.subareas;
+    }
+    return {
+        ...parsed,
+        meta,
+        subareas: (parsed.subareas && typeof parsed.subareas === 'object')
+            ? parsed.subareas
+            : (meta.subareas && typeof meta.subareas === 'object' ? meta.subareas : {})
+    };
+}
+
 /**
  * Reads the native Vault mirror from Directory.Data/thalam-vault.json
  * (falling back to the atomic temp file if the main file is absent/corrupted).
  */
 export async function readNativeVaultSnapshot() {
     if (!isNativeCapacitor()) return null;
-    const primary = await readJsonFileFromData(NATIVE_VAULT_FILE);
-    if (primary && Array.isArray(primary.neurons)) {
+    const primary = normalizeNativeSnapshot(await readJsonFileFromData(NATIVE_VAULT_FILE));
+    if (primary) {
         return primary;
     }
-    const backupTmp = await readJsonFileFromData(NATIVE_VAULT_TMP_FILE);
-    if (backupTmp && Array.isArray(backupTmp.neurons)) {
+    const backupTmp = normalizeNativeSnapshot(await readJsonFileFromData(NATIVE_VAULT_TMP_FILE));
+    if (backupTmp) {
         return backupTmp;
     }
     return null;
@@ -89,12 +106,18 @@ export function writeNativeVaultSnapshot(snapshotObj) {
     const fs = getFilesystemPlugin();
     if (!fs) return Promise.resolve(false);
 
+    const metaObj = snapshotObj?.meta && typeof snapshotObj.meta === 'object' ? snapshotObj.meta : {};
+    const subareasObj = snapshotObj?.subareas && typeof snapshotObj.subareas === 'object'
+        ? snapshotObj.subareas
+        : (metaObj.subareas && typeof metaObj.subareas === 'object' ? metaObj.subareas : {});
+
     const payload = {
-        schemaVersion: 1,
+        schemaVersion: 2,
         app: 'THALAM_NATIVE_VAULT',
         updatedAt: new Date().toISOString(),
+        subareas: subareasObj,
         neurons: Array.isArray(snapshotObj?.neurons) ? snapshotObj.neurons : [],
-        meta: snapshotObj?.meta && typeof snapshotObj.meta === 'object' ? snapshotObj.meta : {}
+        meta: metaObj
     };
     const jsonText = JSON.stringify(payload);
 

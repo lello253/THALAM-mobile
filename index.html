@@ -95,7 +95,7 @@
                                 <input
                                     type="text"
                                     id="vault-search-input"
-                                    placeholder="Cerca note (Ctrl+K)..."
+                                    placeholder="Cerca note, #tag, sotto-aree..."
                                     class="bg-transparent text-xs text-white focus-none w-32 sm-w-44 select-text"
                                 >
                                 <button id="clear-search-btn" type="button" class="hidden text-xs text-slate-400 hover-white px-1 cursor-pointer">✕</button>
@@ -359,6 +359,10 @@
                             <option value="CORTEX_OCCIPITAL">Occipitale</option>
                             <option value="CEREBELLUM_FOLIA">Cervelletto</option>
                             <option value="SPINAL_LONGTERM">Midollo</option>
+                        </select>
+
+                        <select id="active-subarea-select" title="Cambia sotto-area" class="hidden font-mono-code focus-none flex-shrink-0">
+                            <option value="">Generale</option>
                         </select>
 
                         <div class="relative flex-shrink-0" id="synapse-picker-wrapper">
@@ -873,6 +877,9 @@
             </div>
         </div>
     </div>
+
+    <!-- Popover Rapido Assegnazione Sotto-Area (CORTEX / Lobo Espanso) -->
+    <div id="subarea-quick-popover" class="hidden fixed liquid-glass z-50 border-25 p-2 flex flex-col gap-1" role="menu" aria-label="Scegli sotto-area"></div>
 
     <script type="module" src="./js/main.js"></script>
 </body>

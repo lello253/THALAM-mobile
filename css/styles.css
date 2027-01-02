@@ -197,7 +197,7 @@ html, body {
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 8px 10px;
     z-index: 30;
     pointer-events: none;
 }
@@ -208,7 +208,44 @@ html, body {
     flex-wrap: wrap;
     align-items: center;
     gap: 7px;
+    min-width: 0;
     max-width: 100%;
+    flex: 0 1 auto;
+}
+
+#cortex-toggle-btn {
+    flex-shrink: 0;
+    white-space: nowrap;
+    min-width: max-content;
+}
+
+#vault-backup-pill {
+    flex-shrink: 0;
+    white-space: nowrap;
+}
+
+/* Tablet Landscape (900px–1180px): impedisce taglio/sovrapposizione tra THALAM, CORTEX e VAULT */
+@media (max-width: 1180px) and (min-width: 900px) {
+    #main-stage-header {
+        gap: 6px 8px;
+    }
+    .header-group {
+        gap: 6px;
+    }
+    .header-pill {
+        padding: 0.42rem 0.68rem;
+        font-size: 11px;
+    }
+    .brand-subtitle {
+        display: none;
+    }
+    #vault-search-box {
+        flex: 0 1 170px;
+        min-width: 120px;
+    }
+    #vault-search-input {
+        width: clamp(96px, 12vw, 150px) !important;
+    }
 }
 
 /* Compattazione Portrait per evitare sovrapposizioni */
@@ -288,6 +325,8 @@ html, body {
     min-height: 40px;
     padding: 0.5rem 0.875rem;
     font-size: 12px;
+    flex-shrink: 0;
+    white-space: nowrap;
 }
 
 /* Icone Vettoriali Custom THALAM */
@@ -348,7 +387,221 @@ html, body {
     overflow: hidden;
 }
 @media (min-width: 640px) {
-    .cortex-lane { flex-direction: row; align-items: center; }
+    .cortex-lane { flex-direction: row; align-items: stretch; }
+}
+
+.cortex-lane-body {
+    flex: 1 1 0%;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.42rem;
+    justify-content: center;
+}
+
+/* Striscia Sotto-Aree dentro ogni Lobo (CORTEX & Lobo Espanso) */
+.cortex-subareas-strip {
+    display: flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: 6px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding: 1px 4px 2px 1px;
+}
+.cortex-subareas-strip::-webkit-scrollbar { display: none; }
+
+.cortex-subarea-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 27px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    color: #cbd5e1;
+    font-size: 10.5px;
+    font-family: 'JetBrains Mono', monospace;
+    white-space: nowrap;
+    flex-shrink: 0;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
+}
+.cortex-subarea-pill:hover {
+    background: rgba(255, 255, 255, 0.11);
+    color: #ffffff;
+}
+.cortex-subarea-pill.is-active {
+    background: color-mix(in srgb, var(--pill-color, var(--accent-primary)) 18%, rgba(12, 16, 28, 0.9));
+    border-color: var(--pill-color, var(--accent-primary));
+    color: #ffffff;
+    box-shadow: 0 0 12px -3px var(--pill-color, var(--accent-primary));
+}
+.cortex-subarea-pill.is-drop-target {
+    background: color-mix(in srgb, var(--pill-color, var(--accent-primary)) 32%, rgba(12, 16, 28, 0.95));
+    border-color: #ffffff;
+    color: #ffffff;
+    transform: scale(1.06);
+    box-shadow: 0 0 16px -2px var(--pill-color, var(--accent-primary));
+}
+
+.subarea-pill-count {
+    font-size: 9.5px;
+    opacity: 0.72;
+}
+
+.subarea-pill-action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 17px;
+    height: 17px;
+    border-radius: 999px;
+    font-size: 9.5px;
+    color: #94a3b8;
+    background: rgba(255, 255, 255, 0.06);
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+}
+.subarea-pill-action:hover {
+    background: rgba(255, 255, 255, 0.18);
+    color: #ffffff;
+}
+.subarea-pill-action.is-danger:hover {
+    background: rgba(244, 63, 94, 0.30);
+    color: #fecdd3;
+}
+
+.cortex-subarea-add-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 27px;
+    height: 27px;
+    padding: 0 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px dashed rgba(255, 255, 255, 0.24);
+    color: #cbd5e1;
+    font-size: 12px;
+    font-family: 'JetBrains Mono', monospace;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.cortex-subarea-add-btn:hover {
+    background: rgba(255, 255, 255, 0.13);
+    border-color: var(--pill-color, var(--accent-primary));
+    color: #ffffff;
+}
+
+.cortex-subarea-inline-form {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: rgba(8, 12, 22, 0.96);
+    border: 1px solid var(--pill-color, var(--accent-primary));
+    flex-shrink: 0;
+}
+.cortex-subarea-inline-input {
+    width: 122px;
+    font-size: 10.5px;
+    font-family: 'JetBrains Mono', monospace;
+    color: #ffffff;
+    outline: none;
+    user-select: text;
+    -webkit-user-select: text;
+}
+.cortex-subarea-inline-ok {
+    padding: 2px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-family: 'JetBrains Mono', monospace;
+    color: #030408;
+    background: var(--pill-color, var(--accent-primary));
+    font-weight: 700;
+    cursor: pointer;
+}
+
+/* Badge compatto Sotto-Area sulla singola card */
+.card-subarea-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 9.5px;
+    font-family: 'JetBrains Mono', monospace;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #cbd5e1;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.card-subarea-badge:hover {
+    background: rgba(255, 255, 255, 0.14);
+    border-color: var(--badge-color, var(--accent-primary));
+    color: #ffffff;
+}
+.card-subarea-badge.is-assigned {
+    background: color-mix(in srgb, var(--badge-color, var(--accent-primary)) 15%, rgba(10, 14, 24, 0.85));
+    border-color: color-mix(in srgb, var(--badge-color, var(--accent-primary)) 45%, transparent);
+    color: #f1f5f9;
+}
+
+/* Intestazioni gruppo Sotto-Area nella vista Lobo Espanso */
+.cortex-subarea-group {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+.cortex-subarea-group-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 4px 4px 6px 4px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+/* Popover rapido cambio Sotto-Area */
+#subarea-quick-popover {
+    min-width: 185px;
+    max-width: 240px;
+    max-height: 260px;
+    overflow-y: auto;
+    border-radius: 16px;
+    background: rgba(8, 12, 22, 0.98);
+    box-shadow: 0 20px 44px rgba(0, 0, 0, 0.88);
+}
+.subarea-quick-opt {
+    width: 100%;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 9px;
+    border-radius: 10px;
+    font-size: 11px;
+    font-family: 'JetBrains Mono', monospace;
+    color: #cbd5e1;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+}
+.subarea-quick-opt:hover {
+    background: rgba(255, 255, 255, 0.10);
+    color: #ffffff;
+}
+.subarea-quick-opt.is-selected {
+    background: rgba(var(--accent-rgb), 0.18);
+    color: var(--accent-primary);
+    font-weight: 600;
 }
 
 .cortex-cards-scroller {
@@ -1452,7 +1705,8 @@ mark.search-hl {
     font-size: 12px;
 }
 
-#active-lobe-select {
+#active-lobe-select,
+#active-subarea-select {
     max-width: 132px;
     background: rgba(255, 255, 255, 0.06);
     border: 1px solid rgba(255, 255, 255, 0.12);
@@ -1462,7 +1716,12 @@ mark.search-hl {
     color: #e2e8f0;
     cursor: pointer;
 }
-#active-lobe-select option {
+#active-subarea-select {
+    max-width: 124px;
+    border-color: rgba(var(--accent-rgb), 0.28);
+}
+#active-lobe-select option,
+#active-subarea-select option {
     background: #080c16;
     color: #f8fafc;
 }

@@ -183,6 +183,53 @@ export function formatBytes(bytes) {
     return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+export function createEmptySubareasMap() {
+    const map = {};
+    LOBE_ORDER.forEach((k) => { map[k] = []; });
+    return map;
+}
+
+export function normalizeSubareasMap(raw) {
+    const map = createEmptySubareasMap();
+    if (!raw || typeof raw !== 'object') return map;
+
+    LOBE_ORDER.forEach((lobeKey) => {
+        const list = Array.isArray(raw[lobeKey]) ? raw[lobeKey] : [];
+        const seenIds = new Set();
+        const cleaned = [];
+        for (const item of list) {
+            if (!item || typeof item !== 'object') continue;
+            const id = String(item.id || '').trim();
+            const name = String(item.name || '').trim();
+            if (!id || !name || seenIds.has(id)) continue;
+            seenIds.add(id);
+            cleaned.push({ id, name: name.slice(0, 48) });
+        }
+        map[lobeKey] = cleaned;
+    });
+    return map;
+}
+
+export function mergeSubareasMaps(existingMap, incomingMap) {
+    const base = normalizeSubareasMap(existingMap);
+    const inc = normalizeSubareasMap(incomingMap);
+
+    LOBE_ORDER.forEach((lobeKey) => {
+        const list = [...base[lobeKey]];
+        const idSet = new Set(list.map((s) => s.id));
+        const nameSet = new Set(list.map((s) => s.name.toLowerCase()));
+        for (const item of inc[lobeKey]) {
+            if (idSet.has(item.id)) continue;
+            if (nameSet.has(item.name.toLowerCase())) continue;
+            list.push({ id: item.id, name: item.name });
+            idSet.add(item.id);
+            nameSet.add(item.name.toLowerCase());
+        }
+        base[lobeKey] = list;
+    });
+    return base;
+}
+
 function getNeuronTimestampMs(n) {
     const raw = n && (n.updatedAt || n.timestamp);
     if (!raw) return 0;
@@ -194,6 +241,7 @@ function getNeuronContentFingerprint(n) {
     return JSON.stringify({
         title: n.title || '',
         lobe: n.lobe || 'CORTEX_FRONTAL',
+        subareaId: n.subareaId || null,
         linked_neurons: n.linked_neurons || [],
         strokes: n.strokes || [],
         cards: n.cards || [],

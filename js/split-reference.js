@@ -41,8 +41,10 @@ export function createSplitReferenceController({
     getEffectiveLobe,
     getEffectiveSubareaId,
     onOpenInMainEditor,
-    onVisibilityChange
+    onVisibilityChange,
+    onToast
 }) {
+    const hostEl = document.getElementById('view-board');
     const panel = document.getElementById('split-ref-panel');
     const dragHeader = document.getElementById('split-ref-drag-header');
     const selectEl = document.getElementById('split-ref-select');
@@ -161,6 +163,12 @@ export function createSplitReferenceController({
         }
     }
 
+    function getHostSize() {
+        const w = (hostEl && hostEl.clientWidth) || window.innerWidth || 1024;
+        const h = (hostEl && hostEl.clientHeight) || window.innerHeight || 768;
+        return { w, h };
+    }
+
     function applyPanelLayout() {
         panel.classList.remove('split-mode-docked-left', 'split-mode-docked-right', 'split-mode-floating');
         panel.style.left = '';
@@ -185,7 +193,8 @@ export function createSplitReferenceController({
         } else {
             panel.classList.add(state.side === 'right' ? 'split-mode-docked-right' : 'split-mode-docked-left');
             if (state.dockedWidth) {
-                const maxW = Math.max(240, window.innerWidth - 96);
+                const { w: vw } = getHostSize();
+                const maxW = Math.max(240, vw - 96);
                 const clamped = Math.max(240, Math.min(maxW, state.dockedWidth));
                 panel.style.width = `${Math.round(clamped)}px`;
             }
@@ -200,8 +209,7 @@ export function createSplitReferenceController({
     }
 
     function clampFloatingRect() {
-        const vw = window.innerWidth;
-        const vh = window.innerHeight;
+        const { w: vw, h: vh } = getHostSize();
         const minW = 260;
         const minH = 220;
         const maxW = Math.max(minW, vw - 24);
@@ -657,11 +665,13 @@ export function createSplitReferenceController({
         btnMode.addEventListener('click', () => {
             if (state.mode === 'docked') {
                 const r = panel.getBoundingClientRect();
+                const hr = hostEl ? hostEl.getBoundingClientRect() : { left: 0, top: 0 };
+                const { w: vw, h: vh } = getHostSize();
                 state.floatingRect = {
-                    left: Math.max(16, r.left),
-                    top: Math.max(68, r.top),
-                    width: Math.min(Math.max(300, r.width || 380), window.innerWidth - 32),
-                    height: Math.min(Math.max(280, Math.round(window.innerHeight * 0.62)), window.innerHeight - 96)
+                    left: Math.max(16, r.left - hr.left),
+                    top: Math.max(68, r.top - hr.top),
+                    width: Math.min(Math.max(300, r.width || 380), vw - 32),
+                    height: Math.min(Math.max(280, Math.round(vh * 0.62)), vh - 96)
                 };
                 state.mode = 'floating';
             } else {
@@ -705,28 +715,38 @@ export function createSplitReferenceController({
     }
 
     function open(targetNeuronId = null) {
-        const list = getNeurons() || [];
-        if (targetNeuronId && list.some((m) => m.id === targetNeuronId)) {
-            state.neuronId = targetNeuronId;
-        } else if (!state.neuronId || !list.some((m) => m.id === state.neuronId)) {
-            state.neuronId = pickDefaultNeuronId();
-        }
+        try {
+            const list = getNeurons() || [];
+            if (targetNeuronId && list.some((m) => m.id === targetNeuronId)) {
+                state.neuronId = targetNeuronId;
+            } else if (!state.neuronId || !list.some((m) => m.id === state.neuronId)) {
+                state.neuronId = pickDefaultNeuronId();
+            }
 
-        // Apri di default sul lato opposto alla dock strumenti per non ostruirla
-        if (!state.open && state.mode === 'docked') {
-            const dockSide = getDockSide ? getDockSide() : 'right';
-            state.side = dockSide === 'left' ? 'right' : 'left';
-        }
+            // Apri di default sul lato opposto alla dock strumenti per non ostruirla
+            if (!state.open && state.mode === 'docked') {
+                const dockSide = getDockSide ? getDockSide() : 'right';
+                state.side = dockSide === 'left' ? 'right' : 'left';
+            }
 
-        state.open = true;
-        panel.classList.remove('hidden');
-        populateSelector();
-        applyPanelLayout();
-        requestAnimationFrame(() => {
-            resizeCanvas();
-            fitToContent();
-        });
-        if (onVisibilityChange) onVisibilityChange(true);
+            state.open = true;
+            panel.classList.remove('hidden');
+            populateSelector();
+            applyPanelLayout();
+            requestAnimationFrame(() => {
+                try {
+                    resizeCanvas();
+                    fitToContent();
+                } catch (err) {
+                    console.error('[THALAM Split] Errore render iniziale:', err);
+                    if (onToast) onToast('Errore rendering pannello Split');
+                }
+            });
+            if (onVisibilityChange) onVisibilityChange(true);
+        } catch (err) {
+            console.error('[THALAM Split] Errore open():', err);
+            if (onToast) onToast('Errore apertura pannello Split');
+        }
     }
 
     function close() {
@@ -740,10 +760,15 @@ export function createSplitReferenceController({
     }
 
     function toggle(targetNeuronId = null) {
-        if (isOpen() && (!targetNeuronId || targetNeuronId === state.neuronId)) {
-            close();
-        } else {
-            open(targetNeuronId);
+        try {
+            if (isOpen() && (!targetNeuronId || targetNeuronId === state.neuronId)) {
+                close();
+            } else {
+                open(targetNeuronId);
+            }
+        } catch (err) {
+            console.error('[THALAM Split] Errore toggle():', err);
+            if (onToast) onToast('Errore apertura pannello Split');
         }
     }
 

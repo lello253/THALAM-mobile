@@ -30,7 +30,7 @@ import {
     openPdfDocument,
     parsePageRangeExpression,
     renderPdfPageThumbnail,
-    renderPdfPagesToBoardImages
+    importPdfPagesToBoard
 } from './pdf-import.js';
 import { createSplitReferenceController } from './split-reference.js';
 import { testGeminiApiKey } from './ocr-engine.js';
@@ -1149,6 +1149,7 @@ async function openPdfImportModalFromFile(file) {
     const session = {
         ...docHandle,
         mode: 'all',
+        renderMode: 'vector', // 'vector' | 'raster-transparent'
         pickedPages: new Set(Array.from({ length: docHandle.numPages }, (_, i) => i + 1)),
         thumbsLoaded: false,
         importing: false,
@@ -1165,10 +1166,14 @@ async function openPdfImportModalFromFile(file) {
     const progressBox = document.getElementById('pdf-progress-box');
     const progressFill = document.getElementById('pdf-progress-fill');
     const confirmBtn = document.getElementById('btn-pdf-import-confirm');
+    const adaptDarkChk = document.getElementById('pdf-adapt-dark-ink');
 
     if (nameEl) nameEl.textContent = `${docHandle.fileName} · ${docHandle.numPages} ${docHandle.numPages === 1 ? 'pagina' : 'pagine'}`;
     if (titleInp) titleInp.value = docHandle.defaultTitle;
     if (rangeInp) rangeInp.value = `1-${Math.min(10, docHandle.numPages)}`;
+    if (adaptDarkChk) {
+        adaptDarkChk.checked = appState.paperTheme === 'obsidian' || appState.paperTheme === 'slate';
+    }
 
     if (lobeSel) {
         lobeSel.innerHTML = LOBE_ORDER.map((k) =>
@@ -1195,9 +1200,26 @@ async function openPdfImportModalFromFile(file) {
     }
 
     renderPdfPickGrid(session);
+    setPdfImportRenderMode('vector');
     setPdfImportMode('all');
 
     if (modal) modal.classList.remove('hidden');
+}
+
+function setPdfImportRenderMode(renderMode) {
+    const next = renderMode === 'raster-transparent' ? 'raster-transparent' : 'vector';
+    if (pdfImportSession) pdfImportSession.renderMode = next;
+    document.querySelectorAll('[data-pdf-render-mode]').forEach((btn) => {
+        const active = btn.dataset.pdfRenderMode === next;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-checked', active ? 'true' : 'false');
+    });
+    const footerHint = document.getElementById('pdf-import-footer-hint');
+    if (footerHint) {
+        footerHint.textContent = next === 'vector'
+            ? 'Estrazione vettoriale modificabile · fallback trasparente per scansioni'
+            : 'Sfondo trasparente (rimozione bianco > 235) · WebP/PNG pulito';
+    }
 }
 
 async function executePdfImport() {
@@ -1213,6 +1235,7 @@ async function executePdfImport() {
     const titleInp = document.getElementById('pdf-import-title');
     const lobeSel = document.getElementById('pdf-import-lobe');
     const subSel = document.getElementById('pdf-import-subarea');
+    const adaptDarkChk = document.getElementById('pdf-adapt-dark-ink');
     const progressBox = document.getElementById('pdf-progress-box');
     const progressLbl = document.getElementById('pdf-progress-label');
     const progressSize = document.getElementById('pdf-progress-size');
@@ -1223,6 +1246,8 @@ async function executePdfImport() {
     const lobe = (lobeSel && LOBE_ORDER.includes(lobeSel.value)) ? lobeSel.value : 'CORTEX_FRONTAL';
     const rawSubId = subSel ? subSel.value : '';
     const subareaId = rawSubId && getSubareasForLobe(lobe).some((s) => s.id === rawSubId) ? rawSubId : null;
+    const renderMode = session.renderMode === 'raster-transparent' ? 'raster-transparent' : 'vector';
+    const adaptDarkInk = adaptDarkChk ? Boolean(adaptDarkChk.checked) : false;
 
     session.importing = true;
     session.abortCtrl = new AbortController();
@@ -1233,16 +1258,23 @@ async function executePdfImport() {
     }
 
     try {
-        const result = await renderPdfPagesToBoardImages(session.pdfDoc, pages, {
+        const result = await importPdfPagesToBoard(session.pdfDoc, pages, {
+            mode: renderMode,
             maxPixelWidth: 1240,
             maxPixelHeight: 1900,
             displayWidth: 720,
-            pageGap: 32,
-            quality: 0.80,
+            pageGap: 36,
+            quality: 0.82,
+            whiteThreshold: 235,
+            adaptDarkInk,
             signal: session.abortCtrl.signal,
-            onProgress: ({ current, total, pageNum, totalBytes }) => {
+            onProgress: ({ current, total, pageNum, totalBytes, strokeCount, cardCount }) => {
                 const pct = Math.round(((current - 1) / Math.max(1, total)) * 100);
-                if (progressLbl) progressLbl.textContent = `Pagina ${current}/${total} (PDF #${pageNum})...`;
+                if (progressLbl) {
+                    progressLbl.textContent = renderMode === 'vector'
+                        ? `Estrazione pag. ${current}/${total} (PDF #${pageNum}) — ${strokeCount} tratti · ${cardCount} testi`
+                        : `Raster trasparente ${current}/${total} (PDF #${pageNum})...`;
+                }
                 if (progressSize) progressSize.textContent = formatBytes(totalBytes);
                 if (progressFill) progressFill.style.width = `${pct}%`;
             }
@@ -1262,9 +1294,9 @@ async function executePdfImport() {
             node_code: null,
             timestamp: new Date().toISOString(),
             linked_neurons: [],
-            strokes: [],
-            cards: [],
-            images: result.images,
+            strokes: result.strokes || [],
+            cards: result.cards || [],
+            images: result.images || [],
             viewport: result.initialViewport
         };
 
@@ -1276,7 +1308,16 @@ async function executePdfImport() {
         closePdfImportModal();
         if (appState.cortexOpen) toggleCortexView(false);
         openExistingNeuron(newMem, newMem._mappedNodeCode || 'NODE', true);
-        showToast(`✓ PDF importato (${result.images.length} pag. · ${formatBytes(result.totalBytes)})`);
+
+        if (renderMode === 'vector') {
+            const parts = [];
+            if (newMem.strokes.length) parts.push(`${newMem.strokes.length} tratti`);
+            if (newMem.cards.length) parts.push(`${newMem.cards.length} testi`);
+            if (result.fallbackRasterPages > 0) parts.push(`${result.fallbackRasterPages} pag. trasparenti`);
+            showToast(`✓ PDF importato (${parts.join(' · ') || 'pronto'})`);
+        } else {
+            showToast(`✓ PDF trasparente (${newMem.images.length} pag. · ${formatBytes(result.totalBytes)})`);
+        }
     } catch (err) {
         if (err && err.name === 'AbortError') {
             showToast('Importazione PDF annullata');
@@ -4027,8 +4068,19 @@ function bindUIEvents() {
     // Pannello Riferimento / Split interno (sola lettura)
     const splitRefBtn = document.getElementById('btn-split-reference');
     if (splitRefBtn) {
-        splitRefBtn.addEventListener('click', () => {
-            if (splitRefCtrl) splitRefCtrl.toggle();
+        splitRefBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            try {
+                if (!splitRefCtrl) {
+                    console.error('[THALAM Split] Controller non inizializzato');
+                    showToast('Errore: pannello Split non inizializzato');
+                    return;
+                }
+                splitRefCtrl.toggle();
+            } catch (err) {
+                console.error('[THALAM Split] Errore apertura pannello:', err);
+                showToast('Errore apertura pannello Split');
+            }
         });
     }
 
@@ -4072,6 +4124,12 @@ function bindUIEvents() {
     if (pdfRangeInp) {
         pdfRangeInp.addEventListener('input', updatePdfImportSelectionSummary);
     }
+    document.querySelectorAll('[data-pdf-render-mode]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            if (pdfImportSession && pdfImportSession.importing) return;
+            setPdfImportRenderMode(btn.dataset.pdfRenderMode || 'vector');
+        });
+    });
     document.querySelectorAll('.pdf-mode-tab').forEach((btn) => {
         btn.addEventListener('click', () => setPdfImportMode(btn.dataset.pdfMode || 'all'));
     });
@@ -4494,7 +4552,8 @@ async function bootstrap() {
         onVisibilityChange: (visible) => {
             const btn = document.getElementById('btn-split-reference');
             if (btn) btn.classList.toggle('is-active', Boolean(visible));
-        }
+        },
+        onToast: showToast
     });
 
     bindUIEvents();

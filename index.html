@@ -954,6 +954,30 @@
             </div>
 
             <div class="space-y-2 pt-1 border-t-10">
+                <span class="block text-10 font-mono-code uppercase text-slate-400">Modalità di importazione</span>
+                <div id="pdf-render-mode-group" class="grid grid-cols-1 sm-grid-2 gap-2" role="radiogroup" aria-label="Modalità importazione PDF">
+                    <button type="button" data-pdf-render-mode="vector" class="pdf-render-option is-active" aria-checked="true">
+                        <div class="flex items-center justify-between gap-2">
+                            <span class="text-xs font-semibold text-white">Estrai tratti modificabili</span>
+                            <span class="pdf-render-tag font-mono-code">Vettoriale</span>
+                        </div>
+                        <p class="text-10 text-slate-300 leading-snug">Converte linee/curve in tratti THALAM (gomma &amp; lazo) e testi in card editabili.</p>
+                    </button>
+                    <button type="button" data-pdf-render-mode="raster-transparent" class="pdf-render-option" aria-checked="false">
+                        <div class="flex items-center justify-between gap-2">
+                            <span class="text-xs font-semibold text-white">Sfondo trasparente</span>
+                            <span class="pdf-render-tag font-mono-code">Raster pulito</span>
+                        </div>
+                        <p class="text-10 text-slate-300 leading-snug">Rimuove il bianco (lum &gt; 235) per appoggiare scansioni e schemi sulla griglia.</p>
+                    </button>
+                </div>
+                <label id="pdf-adapt-dark-row" class="flex items-center justify-between gap-2 px-3 py-1-5 rounded-xl bg-glass-4 border-1 cursor-pointer">
+                    <span class="text-10 text-slate-300">Adatta inchiostro nero allo sfondo scuro (per pagine raster/scansioni)</span>
+                    <input type="checkbox" id="pdf-adapt-dark-ink" class="ocr-toggle-checkbox">
+                </label>
+            </div>
+
+            <div class="space-y-2 pt-1 border-t-10">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                     <div class="pdf-mode-tabs" role="tablist" aria-label="Selezione pagine PDF">
                         <button type="button" data-pdf-mode="all" class="pdf-mode-tab is-active">Tutte</button>
@@ -994,7 +1018,7 @@
             </div>
 
             <div class="flex items-center justify-between gap-2 pt-2 border-t-10">
-                <span class="text-10 text-slate-400">Compressione WebP/JPEG (~0.80) · pagine impilate in verticale</span>
+                <span id="pdf-import-footer-hint" class="text-10 text-slate-400">Estrazione vettoriale modificabile · pagine impilate in verticale</span>
                 <div class="flex items-center gap-2 flex-shrink-0">
                     <button id="btn-pdf-import-cancel" type="button" class="px-3-5 py-2 rounded-xl bg-glass-6 hover-bg text-xs font-mono-code text-slate-300 cursor-pointer">Annulla</button>
                     <button id="btn-pdf-import-confirm" type="button" class="liquid-btn px-4 py-2 rounded-xl text-xs font-semibold tracking-wider uppercase cursor-pointer">Importa</button>

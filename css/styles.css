@@ -2434,9 +2434,42 @@ input[type="range"]:not(#hsv-hue-slider)::-webkit-slider-thumb {
    ============================================================================ */
 .pdf-import-card {
     background: rgba(8, 11, 19, 0.98);
-    max-width: 540px;
+    max-width: 560px;
     max-height: 90dvh;
     overflow-y: auto;
+}
+
+.pdf-render-option {
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 10px 12px;
+    border-radius: 15px;
+    background: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.pdf-render-option:hover {
+    background: rgba(255, 255, 255, 0.09);
+}
+.pdf-render-option.is-active {
+    background: rgba(var(--accent-rgb), 0.16);
+    border-color: var(--accent-primary);
+    box-shadow: 0 0 0 1px rgba(var(--accent-rgb), 0.30) inset;
+}
+.pdf-render-tag {
+    font-size: 9.5px;
+    padding: 2px 6px;
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.08);
+    color: #cbd5e1;
+    flex-shrink: 0;
+}
+.pdf-render-option.is-active .pdf-render-tag {
+    background: rgba(var(--accent-rgb), 0.24);
+    color: var(--accent-primary);
 }
 
 .pdf-mode-tabs {
@@ -2526,13 +2559,15 @@ input[type="range"]:not(#hsv-hue-slider)::-webkit-slider-thumb {
    PATCH B.2: PANNELLO RIFERIMENTO / SPLIT INTERNO (SOLA LETTURA)
    ============================================================================ */
 #split-ref-panel {
-    position: fixed;
-    z-index: 44;
+    position: absolute;
+    z-index: 33;
     display: flex;
     flex-direction: column;
+    opacity: 1;
+    pointer-events: auto;
     border-radius: 20px;
     overflow: hidden;
-    background: rgba(8, 12, 22, 0.94);
+    background: rgba(8, 12, 22, 0.95);
     border: 1px solid rgba(255, 255, 255, 0.18);
     box-shadow: 0 24px 56px -12px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(var(--accent-rgb), 0.18);
     touch-action: none;
@@ -2541,28 +2576,28 @@ input[type="range"]:not(#hsv-hue-slider)::-webkit-slider-thumb {
 }
 
 #split-ref-panel.split-mode-docked-left {
-    top: calc(64px + var(--safe-top));
+    top: var(--dock-top-clearance, calc(64px + var(--safe-top)));
     bottom: calc(14px + var(--safe-bottom));
     left: calc(12px + var(--safe-left));
     right: auto;
     width: min(44vw, 480px);
     min-width: 240px;
-    max-width: calc(100vw - 92px);
+    max-width: calc(100% - 92px);
 }
 #split-ref-panel.split-mode-docked-right {
-    top: calc(64px + var(--safe-top));
+    top: var(--dock-top-clearance, calc(64px + var(--safe-top)));
     bottom: calc(14px + var(--safe-bottom));
     right: calc(70px + var(--safe-right));
     left: auto;
     width: min(44vw, 480px);
     min-width: 240px;
-    max-width: calc(100vw - 96px);
+    max-width: calc(100% - 96px);
 }
 #split-ref-panel.split-mode-floating {
     min-width: 260px;
     min-height: 220px;
-    max-width: calc(100vw - 24px);
-    max-height: calc(100dvh - 84px);
+    max-width: calc(100% - 24px);
+    max-height: calc(100% - 84px);
 }
 
 .split-ref-header {

@@ -224,6 +224,17 @@ html, body {
     white-space: nowrap;
 }
 
+#vault-search-box {
+    flex: 0 1 auto;
+}
+#vault-search-box > .header-pill {
+    min-width: 0;
+    width: 100%;
+}
+#vault-search-input {
+    min-width: 148px;
+}
+
 /* Tablet Landscape (900px–1180px): impedisce taglio/sovrapposizione tra THALAM, CORTEX e VAULT */
 @media (max-width: 1180px) and (min-width: 900px) {
     #main-stage-header {
@@ -240,11 +251,12 @@ html, body {
         display: none;
     }
     #vault-search-box {
-        flex: 0 1 170px;
-        min-width: 120px;
+        flex: 0 1 190px;
+        min-width: 168px;
     }
     #vault-search-input {
-        width: clamp(96px, 12vw, 150px) !important;
+        width: clamp(134px, 14vw, 168px) !important;
+        min-width: 134px;
     }
 }
 
@@ -260,8 +272,8 @@ html, body {
         justify-content: space-between;
     }
     .brand-subtitle { display: none; }
-    #vault-search-box { flex: 1 1 160px; min-width: 130px; }
-    #vault-search-input { width: 100% !important; }
+    #vault-search-box { flex: 1 1 170px; min-width: 152px; }
+    #vault-search-input { width: 100% !important; min-width: 0; }
     #spine-controls-pill { flex-shrink: 1; }
 }
 
@@ -1056,6 +1068,62 @@ mark.search-hl {
 .archive-lobe-chips .search-lobe-chip {
     min-height: 34px;
     padding: 4px 10px;
+}
+
+/* Striscia secondaria compatta Sotto-Aree (Ricerca + Archivio Lavagne) */
+.search-subarea-filters,
+.archive-subarea-chips {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    gap: 5px;
+    flex-shrink: 0;
+    scrollbar-width: none;
+}
+.search-subarea-filters::-webkit-scrollbar,
+.archive-subarea-chips::-webkit-scrollbar {
+    display: none;
+}
+.search-subarea-filters {
+    padding: 2px 0 4px 0;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+.archive-subarea-chips {
+    padding: 7px 12px;
+    background: rgba(255, 255, 255, 0.02);
+}
+.subarea-filter-chip {
+    min-height: 28px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.5px;
+    font-family: 'JetBrains Mono', monospace;
+    color: #cbd5e1;
+    background: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    cursor: pointer;
+    flex-shrink: 0;
+    white-space: nowrap;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.subarea-filter-chip:hover {
+    background: rgba(255, 255, 255, 0.11);
+    color: #ffffff;
+}
+.subarea-filter-chip.is-active {
+    background: color-mix(in srgb, var(--chip-color, var(--accent-primary)) 18%, rgba(12, 17, 29, 0.92));
+    border-color: var(--chip-color, var(--accent-primary));
+    color: #ffffff;
+    font-weight: 600;
+}
+.subarea-filter-chip-count {
+    font-size: 9.5px;
+    opacity: 0.72;
 }
 
 /* ============================================================================
@@ -2360,3 +2428,323 @@ input[type="range"]:not(#hsv-hue-slider)::-webkit-slider-thumb {
 ::-webkit-scrollbar { width: 4px; height: 4px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.16); border-radius: 999px; }
+
+/* ============================================================================
+   PATCH B.1: MODALE IMPORTAZIONE PDF -> LAVAGNA
+   ============================================================================ */
+.pdf-import-card {
+    background: rgba(8, 11, 19, 0.98);
+    max-width: 540px;
+    max-height: 90dvh;
+    overflow-y: auto;
+}
+
+.pdf-mode-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px;
+    border-radius: 13px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+}
+.pdf-mode-tab {
+    padding: 5px 11px;
+    border-radius: 10px;
+    font-size: 11px;
+    font-family: 'JetBrains Mono', monospace;
+    color: #94a3b8;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+}
+.pdf-mode-tab:hover { color: #ffffff; }
+.pdf-mode-tab.is-active {
+    background: rgba(var(--accent-rgb), 0.24);
+    color: #ffffff;
+    font-weight: 600;
+}
+
+.pdf-pages-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(74px, 1fr));
+    gap: 8px;
+    max-height: 220px;
+    overflow-y: auto;
+    padding: 4px 2px;
+}
+.pdf-page-chip {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 6px 4px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    color: #cbd5e1;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10.5px;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+}
+.pdf-page-chip:hover {
+    background: rgba(255, 255, 255, 0.10);
+    color: #ffffff;
+}
+.pdf-page-chip.is-selected {
+    background: rgba(var(--accent-rgb), 0.18);
+    border-color: var(--accent-primary);
+    color: #ffffff;
+    box-shadow: 0 0 0 1px rgba(var(--accent-rgb), 0.35) inset;
+}
+.pdf-page-thumb {
+    width: 100%;
+    aspect-ratio: 1 / 1.38;
+    object-fit: cover;
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.pdf-progress-track {
+    width: 100%;
+    height: 7px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.09);
+    overflow: hidden;
+}
+.pdf-progress-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent-primary), var(--accent-secondary));
+    transition: width 0.18s ease;
+}
+
+/* ============================================================================
+   PATCH B.2: PANNELLO RIFERIMENTO / SPLIT INTERNO (SOLA LETTURA)
+   ============================================================================ */
+#split-ref-panel {
+    position: fixed;
+    z-index: 44;
+    display: flex;
+    flex-direction: column;
+    border-radius: 20px;
+    overflow: hidden;
+    background: rgba(8, 12, 22, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow: 0 24px 56px -12px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(var(--accent-rgb), 0.18);
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+#split-ref-panel.split-mode-docked-left {
+    top: calc(64px + var(--safe-top));
+    bottom: calc(14px + var(--safe-bottom));
+    left: calc(12px + var(--safe-left));
+    right: auto;
+    width: min(44vw, 480px);
+    min-width: 240px;
+    max-width: calc(100vw - 92px);
+}
+#split-ref-panel.split-mode-docked-right {
+    top: calc(64px + var(--safe-top));
+    bottom: calc(14px + var(--safe-bottom));
+    right: calc(70px + var(--safe-right));
+    left: auto;
+    width: min(44vw, 480px);
+    min-width: 240px;
+    max-width: calc(100vw - 96px);
+}
+#split-ref-panel.split-mode-floating {
+    min-width: 260px;
+    min-height: 220px;
+    max-width: calc(100vw - 24px);
+    max-height: calc(100dvh - 84px);
+}
+
+.split-ref-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 10px;
+    background: rgba(14, 19, 32, 0.94);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    flex-shrink: 0;
+}
+#split-ref-panel.split-mode-floating .split-ref-header {
+    cursor: grab;
+}
+#split-ref-panel.split-mode-floating .split-ref-header:active {
+    cursor: grabbing;
+}
+
+.split-ref-badge {
+    font-size: 9px;
+    font-family: 'JetBrains Mono', monospace;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    padding: 2px 6px;
+    border-radius: 7px;
+    background: rgba(var(--accent-rgb), 0.16);
+    border: 1px solid rgba(var(--accent-rgb), 0.35);
+    color: var(--accent-primary);
+    flex-shrink: 0;
+}
+
+#split-ref-select {
+    flex: 1 1 auto;
+    min-width: 90px;
+    max-width: 100%;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 10px;
+    padding: 4px 8px;
+    color: #f8fafc;
+    font-size: 11px;
+    font-family: 'JetBrains Mono', monospace;
+    outline: none;
+}
+#split-ref-select option,
+#split-ref-select optgroup {
+    background: #0b101d;
+    color: #f8fafc;
+}
+
+.split-ref-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 10px;
+    background: rgba(10, 14, 24, 0.85);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    flex-shrink: 0;
+}
+
+.split-ref-icon-btn {
+    min-width: 26px;
+    height: 26px;
+    padding: 0 7px;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    font-size: 10.5px;
+    font-family: 'JetBrains Mono', monospace;
+    color: #cbd5e1;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.split-ref-icon-btn:hover {
+    background: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+}
+.split-ref-icon-btn.is-active {
+    background: rgba(var(--accent-rgb), 0.20);
+    border-color: rgba(var(--accent-rgb), 0.50);
+    color: var(--accent-primary);
+}
+
+.split-ref-stage {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 120px;
+    overflow: hidden;
+    background: #030408;
+    cursor: grab;
+    touch-action: none;
+}
+.split-ref-stage:active {
+    cursor: grabbing;
+}
+#split-ref-canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+}
+.split-ref-empty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 18px;
+    text-align: center;
+    color: #94a3b8;
+    font-size: 12px;
+    pointer-events: none;
+}
+
+/* Maniglia ridimensionamento laterale (Split) */
+.split-ref-resize-edge {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 12px;
+    z-index: 6;
+    cursor: ew-resize;
+    touch-action: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.split-ref-resize-edge::after {
+    content: '';
+    width: 3px;
+    height: 36px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.24);
+    transition: background 0.14s ease, height 0.14s ease;
+}
+.split-ref-resize-edge:hover::after {
+    background: var(--accent-primary);
+    height: 52px;
+}
+#split-ref-panel.split-mode-docked-left .split-ref-resize-edge {
+    right: 0;
+}
+#split-ref-panel.split-mode-docked-right .split-ref-resize-edge {
+    left: 0;
+}
+#split-ref-panel.split-mode-floating .split-ref-resize-edge {
+    display: none;
+}
+
+/* Maniglia ridimensionamento angolo (Finestra flottante) */
+.split-ref-resize-corner {
+    display: none;
+    position: absolute;
+    right: 2px;
+    bottom: 2px;
+    width: 24px;
+    height: 24px;
+    z-index: 7;
+    cursor: nwse-resize;
+    touch-action: none;
+    align-items: flex-end;
+    justify-content: flex-end;
+    padding: 4px;
+    color: rgba(255, 255, 255, 0.45);
+}
+#split-ref-panel.split-mode-floating .split-ref-resize-corner {
+    display: flex;
+}
+.split-ref-resize-corner:hover {
+    color: var(--accent-primary);
+}
+
+#btn-split-reference.is-active {
+    background: rgba(var(--accent-rgb), 0.22);
+    border-color: rgba(var(--accent-rgb), 0.52);
+    color: var(--accent-primary);
+}
+

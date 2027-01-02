@@ -26,6 +26,13 @@ import {
 import { createBrain3DEngine } from './brain3d.js';
 import { createBoardController } from './board.js';
 import { exportBoardToPDF } from './pdf-export.js';
+import {
+    openPdfDocument,
+    parsePageRangeExpression,
+    renderPdfPageThumbnail,
+    renderPdfPagesToBoardImages
+} from './pdf-import.js';
+import { createSplitReferenceController } from './split-reference.js';
 import { testGeminiApiKey } from './ocr-engine.js';
 import {
     isNativeCapacitor,
@@ -52,8 +59,10 @@ const appState = {
     linkedNeuronIds: [],
     searchQuery: '',
     searchLobeFilter: 'ALL',
+    searchSubareaFilter: 'ALL', // 'ALL' | '__NONE__' | subareaId
     searchSort: 'recent', // 'recent' | 'alpha'
     isolatedLobe: null, // null | chiave in LOBE_ORDER
+    archiveSubareaFilter: 'ALL', // 'ALL' | '__NONE__' | subareaId
     snapDelayMs: 450,
     gridStyle: 'dots',
     customPalette: [...DEFAULT_PALETTE],
@@ -73,11 +82,14 @@ let backupReminderDismissedThisSession = false;
 let saveTimer = null;
 let isRenamingInline = false;
 let pendingBackupImport = null;
+let pdfImportSession = null;
+let pdfImportDefaults = { lobeKey: null, subareaId: null };
 let swRegistration = null;
 let swReloading = false;
 
 let brainEngine = null;
 let boardCtrl = null;
+let splitRefCtrl = null;
 
 // ----------------------------------------------------------------------------
 // TOAST & PREFERENZE PERSISTENTI
@@ -195,6 +207,7 @@ function switchView(nextView) {
     } else {
         setZenMode(false);
         toggleArchiveDrawer(false);
+        if (splitRefCtrl && splitRefCtrl.isOpen()) splitRefCtrl.close();
         if (boardCtrl) {
             boardCtrl.hideCardFormatToolbar();
             boardCtrl.closeOcrPreviewModal();
@@ -298,6 +311,11 @@ async function createSubarea(lobeKey, rawName) {
     syncActiveSubareaSelect();
     if (appState.cortexOpen) renderCortexLanes();
     renderArchiveList();
+    const searchPopCreate = document.getElementById('search-results-popover');
+    if (searchPopCreate && !searchPopCreate.classList.contains('hidden')) {
+        renderSearchSubareaFilters();
+        renderSearchResults();
+    }
     showToast(`✓ Sotto-area "${name}" creata`);
     return item;
 }
@@ -315,7 +333,10 @@ async function renameSubarea(lobeKey, subareaId, rawName) {
     if (appState.cortexOpen) renderCortexLanes();
     renderArchiveList();
     const searchPop = document.getElementById('search-results-popover');
-    if (searchPop && !searchPop.classList.contains('hidden')) renderSearchResults();
+    if (searchPop && !searchPop.classList.contains('hidden')) {
+        renderSearchSubareaFilters();
+        renderSearchResults();
+    }
     showToast(`✓ Rinominata in "${name}"`);
     return true;
 }
@@ -328,6 +349,12 @@ async function deleteSubarea(lobeKey, subareaId) {
     appState.subareas[lobeKey] = list.filter((s) => s.id !== subareaId);
     if (appState.cortexSubareaFilter[lobeKey] === subareaId) {
         appState.cortexSubareaFilter[lobeKey] = null;
+    }
+    if (appState.searchSubareaFilter === subareaId) {
+        appState.searchSubareaFilter = 'ALL';
+    }
+    if (appState.archiveSubareaFilter === subareaId) {
+        appState.archiveSubareaFilter = 'ALL';
     }
 
     for (const mem of backendNeurons) {
@@ -342,7 +369,10 @@ async function deleteSubarea(lobeKey, subareaId) {
     if (appState.cortexOpen) renderCortexLanes();
     renderArchiveList();
     const searchPop = document.getElementById('search-results-popover');
-    if (searchPop && !searchPop.classList.contains('hidden')) renderSearchResults();
+    if (searchPop && !searchPop.classList.contains('hidden')) {
+        renderSearchSubareaFilters();
+        renderSearchResults();
+    }
     showToast(`Sotto-area "${target.name}" rimossa (lavagne conservate in Tutte)`);
 }
 
@@ -366,7 +396,10 @@ async function setNeuronSubarea(neuronId, subareaId) {
     if (appState.cortexOpen) renderCortexLanes();
     renderArchiveList();
     const searchPop = document.getElementById('search-results-popover');
-    if (searchPop && !searchPop.classList.contains('hidden')) renderSearchResults();
+    if (searchPop && !searchPop.classList.contains('hidden')) {
+        renderSearchSubareaFilters();
+        renderSearchResults();
+    }
 }
 
 function closeSubareaQuickPopover() {
@@ -496,6 +529,7 @@ function setIsolatedLobe(lobeKey, { persist = true, silent = false } = {}) {
     const next = LOBE_ORDER.includes(lobeKey) ? lobeKey : null;
     const changed = appState.isolatedLobe !== next;
     appState.isolatedLobe = next;
+    if (changed) appState.archiveSubareaFilter = 'ALL';
 
     if (brainEngine) brainEngine.setIsolatedLobe(next);
     updateIsolatedLobeUI();
@@ -583,6 +617,7 @@ function setPaperTheme(themeKey, persist = true) {
     if (!PAPER_THEMES[themeKey]) return;
     appState.paperTheme = themeKey;
     if (boardCtrl) boardCtrl.setPaperTheme(themeKey);
+    if (splitRefCtrl) splitRefCtrl.refresh();
     updatePaperThemeUI();
     if (persist) {
         persistBoardPrefs();
@@ -653,6 +688,7 @@ function syncConnectomeAndViews() {
     renderArchiveList();
     updateEdgeTabUI();
     updateIsolatedLobeUI();
+    if (splitRefCtrl) splitRefCtrl.refresh();
     if (appState.cortexOpen) renderCortexLanes();
     const searchPop = document.getElementById('search-results-popover');
     if (searchPop && !searchPop.classList.contains('hidden')) {
@@ -855,6 +891,10 @@ function handleNativeBackButton() {
         closeSubareaQuickPopover();
         return;
     }
+    if (isElementOpen('pdf-import-modal')) {
+        closePdfImportModal();
+        return;
+    }
     if (isElementOpen('import-backup-modal')) {
         closeImportBackupModal();
         return;
@@ -883,6 +923,10 @@ function handleNativeBackButton() {
     }
     if (isElementOpen('search-results-popover')) {
         closeSearchPalette();
+        return;
+    }
+    if (splitRefCtrl && splitRefCtrl.isOpen()) {
+        splitRefCtrl.close();
         return;
     }
     if (isRenamingInline) {
@@ -917,6 +961,337 @@ function setupNativeBackButton() {
     registerNativeBackButton(() => {
         handleNativeBackButton();
     });
+}
+
+// ----------------------------------------------------------------------------
+// IMPORTAZIONE LAVAGNE DA FILE PDF (PATCH B.1 — PDF.JS CLIENT-SIDE)
+// ----------------------------------------------------------------------------
+function populatePdfImportSubareaSelect(lobeKey, preselectId = null) {
+    const subSel = document.getElementById('pdf-import-subarea');
+    if (!subSel) return;
+    const list = getSubareasForLobe(lobeKey);
+    subSel.innerHTML = `<option value="">Generale</option>` + list.map((s) =>
+        `<option value="${escapeHTML(s.id)}">${escapeHTML(s.name)}</option>`
+    ).join('');
+    if (preselectId && list.some((s) => s.id === preselectId)) {
+        subSel.value = preselectId;
+    } else {
+        subSel.value = '';
+    }
+}
+
+function getSelectedPdfPagesFromModal() {
+    if (!pdfImportSession) return [];
+    const total = pdfImportSession.numPages || 0;
+    if (pdfImportSession.mode === 'all') {
+        return Array.from({ length: total }, (_, i) => i + 1);
+    }
+    if (pdfImportSession.mode === 'range') {
+        const rangeInput = document.getElementById('pdf-range-input');
+        const parsed = parsePageRangeExpression(rangeInput ? rangeInput.value : '', total);
+        return parsed.pages;
+    }
+    return Array.from(pdfImportSession.pickedPages).sort((a, b) => a - b);
+}
+
+function updatePdfImportSelectionSummary() {
+    const infoEl = document.getElementById('pdf-import-selection-info');
+    const hintEl = document.getElementById('pdf-range-hint');
+    const confirmBtn = document.getElementById('btn-pdf-import-confirm');
+    if (!pdfImportSession) return;
+
+    const total = pdfImportSession.numPages || 0;
+    const pages = getSelectedPdfPagesFromModal();
+    if (infoEl) {
+        infoEl.textContent = pages.length === 1
+            ? `1 pagina selezionata (su ${total})`
+            : `${pages.length} pagine selezionate (su ${total})`;
+    }
+    if (hintEl && pdfImportSession.mode === 'range') {
+        const rangeInput = document.getElementById('pdf-range-input');
+        const parsed = parsePageRangeExpression(rangeInput ? rangeInput.value : '', total);
+        if (parsed.invalid && rangeInput && rangeInput.value.trim()) {
+            hintEl.textContent = `Alcuni numeri sono fuori intervallo (1–${total}) o non validi.`;
+            hintEl.className = 'text-10 text-amber-300';
+        } else {
+            hintEl.textContent = `Intervallo valido da 1 a ${total} (es. 1-${Math.min(5, total)}).`;
+            hintEl.className = 'text-10 text-slate-400';
+        }
+    }
+    if (confirmBtn && !pdfImportSession.importing) {
+        confirmBtn.disabled = pages.length === 0;
+        confirmBtn.style.opacity = pages.length === 0 ? '0.45' : '';
+    }
+}
+
+function setPdfImportMode(mode) {
+    if (!pdfImportSession) return;
+    pdfImportSession.mode = mode;
+    document.querySelectorAll('.pdf-mode-tab').forEach((btn) => {
+        btn.classList.toggle('is-active', btn.dataset.pdfMode === mode);
+    });
+    const rangeBox = document.getElementById('pdf-range-box');
+    const pickBox = document.getElementById('pdf-pick-box');
+    if (rangeBox) rangeBox.classList.toggle('hidden', mode !== 'range');
+    if (pickBox) pickBox.classList.toggle('hidden', mode !== 'pick');
+    updatePdfImportSelectionSummary();
+
+    if (mode === 'pick' && !pdfImportSession.thumbsLoaded && pdfImportSession.numPages <= 24) {
+        loadPdfModalThumbnails(pdfImportSession);
+    }
+}
+
+async function loadPdfModalThumbnails(session) {
+    if (!session || session.thumbsLoaded) return;
+    session.thumbsLoaded = true;
+    const grid = document.getElementById('pdf-pages-grid');
+    if (!grid) return;
+
+    for (let p = 1; p <= session.numPages; p++) {
+        if (pdfImportSession !== session || session.aborted) return;
+        const imgEl = grid.querySelector(`img[data-thumb-page="${p}"]`);
+        if (!imgEl) continue;
+        try {
+            const url = await renderPdfPageThumbnail(session.pdfDoc, p, 110);
+            if (pdfImportSession !== session || session.aborted) return;
+            imgEl.src = url;
+            imgEl.classList.remove('hidden');
+        } catch {
+            // mantieni il badge numerico se una miniatura fallisce
+        }
+    }
+}
+
+function renderPdfPickGrid(session) {
+    const grid = document.getElementById('pdf-pages-grid');
+    if (!grid || !session) return;
+    const showThumbs = session.numPages <= 24;
+    let html = '';
+    for (let p = 1; p <= session.numPages; p++) {
+        const selected = session.pickedPages.has(p);
+        html += `
+            <button type="button" data-pick-page="${p}" class="pdf-page-chip ${selected ? 'is-selected' : ''}">
+                ${showThumbs ? `<img data-thumb-page="${p}" alt="Pag. ${p}" class="pdf-page-thumb hidden">` : ''}
+                <span>Pag. ${p}</span>
+            </button>
+        `;
+    }
+    grid.innerHTML = html;
+    grid.querySelectorAll('[data-pick-page]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            if (!pdfImportSession || pdfImportSession.importing) return;
+            const pageNum = parseInt(btn.dataset.pickPage, 10);
+            if (pdfImportSession.pickedPages.has(pageNum)) {
+                pdfImportSession.pickedPages.delete(pageNum);
+                btn.classList.remove('is-selected');
+            } else {
+                pdfImportSession.pickedPages.add(pageNum);
+                btn.classList.add('is-selected');
+            }
+            updatePdfImportSelectionSummary();
+        });
+    });
+}
+
+function triggerPdfImportPicker({ lobeKey = null, subareaId = null } = {}) {
+    pdfImportDefaults = {
+        lobeKey: LOBE_ORDER.includes(lobeKey) ? lobeKey : (appState.isolatedLobe || null),
+        subareaId: subareaId || null
+    };
+    const inp = document.getElementById('pdf-import-input');
+    if (!inp) return;
+    inp.value = '';
+    inp.click();
+}
+
+function closePdfImportModal() {
+    const session = pdfImportSession;
+    pdfImportSession = null;
+    if (session) {
+        session.aborted = true;
+        if (session.abortCtrl) {
+            try { session.abortCtrl.abort(); } catch {}
+        }
+        if (typeof session.cleanup === 'function') {
+            session.cleanup();
+        }
+    }
+    const modal = document.getElementById('pdf-import-modal');
+    if (modal) modal.classList.add('hidden');
+}
+
+async function openPdfImportModalFromFile(file) {
+    if (!file) return;
+    if (!/\.pdf$/i.test(file.name || '') && file.type && file.type !== 'application/pdf') {
+        showToast('Seleziona un file PDF valido (.pdf)');
+        return;
+    }
+
+    showToast('Lettura PDF in corso...');
+    let docHandle = null;
+    try {
+        docHandle = await openPdfDocument(file);
+    } catch (err) {
+        console.error('Errore apertura PDF:', err);
+        showToast('Impossibile leggere questo PDF');
+        return;
+    }
+
+    if (!docHandle || docHandle.numPages <= 0) {
+        if (docHandle) await docHandle.cleanup();
+        showToast('Il file PDF non contiene pagine');
+        return;
+    }
+
+    closePdfImportModal();
+    toggleArchiveDrawer(false);
+
+    const session = {
+        ...docHandle,
+        mode: 'all',
+        pickedPages: new Set(Array.from({ length: docHandle.numPages }, (_, i) => i + 1)),
+        thumbsLoaded: false,
+        importing: false,
+        aborted: false,
+        abortCtrl: null
+    };
+    pdfImportSession = session;
+
+    const modal = document.getElementById('pdf-import-modal');
+    const nameEl = document.getElementById('pdf-import-filename');
+    const titleInp = document.getElementById('pdf-import-title');
+    const lobeSel = document.getElementById('pdf-import-lobe');
+    const rangeInp = document.getElementById('pdf-range-input');
+    const progressBox = document.getElementById('pdf-progress-box');
+    const progressFill = document.getElementById('pdf-progress-fill');
+    const confirmBtn = document.getElementById('btn-pdf-import-confirm');
+
+    if (nameEl) nameEl.textContent = `${docHandle.fileName} · ${docHandle.numPages} ${docHandle.numPages === 1 ? 'pagina' : 'pagine'}`;
+    if (titleInp) titleInp.value = docHandle.defaultTitle;
+    if (rangeInp) rangeInp.value = `1-${Math.min(10, docHandle.numPages)}`;
+
+    if (lobeSel) {
+        lobeSel.innerHTML = LOBE_ORDER.map((k) =>
+            `<option value="${k}">${escapeHTML(getLobeDisplayLabel(k))}</option>`
+        ).join('');
+        const defaultLobe = (pdfImportDefaults.lobeKey && LOBE_ORDER.includes(pdfImportDefaults.lobeKey))
+            ? pdfImportDefaults.lobeKey
+            : (appState.isolatedLobe && LOBE_ORDER.includes(appState.isolatedLobe) ? appState.isolatedLobe : 'CORTEX_FRONTAL');
+        lobeSel.value = defaultLobe;
+
+        let defaultSub = pdfImportDefaults.subareaId;
+        if (!defaultSub && appState.isolatedLobe === defaultLobe && appState.archiveSubareaFilter && appState.archiveSubareaFilter !== 'ALL' && appState.archiveSubareaFilter !== '__NONE__') {
+            defaultSub = appState.archiveSubareaFilter;
+        }
+        populatePdfImportSubareaSelect(defaultLobe, defaultSub);
+    }
+
+    if (progressBox) progressBox.classList.add('hidden');
+    if (progressFill) progressFill.style.width = '0%';
+    if (confirmBtn) {
+        confirmBtn.disabled = false;
+        confirmBtn.textContent = 'Importa';
+        confirmBtn.style.opacity = '';
+    }
+
+    renderPdfPickGrid(session);
+    setPdfImportMode('all');
+
+    if (modal) modal.classList.remove('hidden');
+}
+
+async function executePdfImport() {
+    const session = pdfImportSession;
+    if (!session || session.importing) return;
+
+    const pages = getSelectedPdfPagesFromModal();
+    if (pages.length === 0) {
+        showToast('Seleziona almeno una pagina PDF');
+        return;
+    }
+
+    const titleInp = document.getElementById('pdf-import-title');
+    const lobeSel = document.getElementById('pdf-import-lobe');
+    const subSel = document.getElementById('pdf-import-subarea');
+    const progressBox = document.getElementById('pdf-progress-box');
+    const progressLbl = document.getElementById('pdf-progress-label');
+    const progressSize = document.getElementById('pdf-progress-size');
+    const progressFill = document.getElementById('pdf-progress-fill');
+    const confirmBtn = document.getElementById('btn-pdf-import-confirm');
+
+    const boardTitle = (titleInp ? titleInp.value.trim() : '') || session.defaultTitle || `PDF_${backendNeurons.length + 1}`;
+    const lobe = (lobeSel && LOBE_ORDER.includes(lobeSel.value)) ? lobeSel.value : 'CORTEX_FRONTAL';
+    const rawSubId = subSel ? subSel.value : '';
+    const subareaId = rawSubId && getSubareasForLobe(lobe).some((s) => s.id === rawSubId) ? rawSubId : null;
+
+    session.importing = true;
+    session.abortCtrl = new AbortController();
+    if (progressBox) progressBox.classList.remove('hidden');
+    if (confirmBtn) {
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = 'Importazione...';
+    }
+
+    try {
+        const result = await renderPdfPagesToBoardImages(session.pdfDoc, pages, {
+            maxPixelWidth: 1240,
+            maxPixelHeight: 1900,
+            displayWidth: 720,
+            pageGap: 32,
+            quality: 0.80,
+            signal: session.abortCtrl.signal,
+            onProgress: ({ current, total, pageNum, totalBytes }) => {
+                const pct = Math.round(((current - 1) / Math.max(1, total)) * 100);
+                if (progressLbl) progressLbl.textContent = `Pagina ${current}/${total} (PDF #${pageNum})...`;
+                if (progressSize) progressSize.textContent = formatBytes(totalBytes);
+                if (progressFill) progressFill.style.width = `${pct}%`;
+            }
+        });
+
+        if (pdfImportSession !== session || session.aborted) return;
+
+        if (progressFill) progressFill.style.width = '100%';
+        if (progressSize) progressSize.textContent = formatBytes(result.totalBytes);
+        if (progressLbl) progressLbl.textContent = 'Salvataggio lavagna nel Vault...';
+
+        const newMem = {
+            id: 'mem_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 5),
+            title: boardTitle,
+            lobe,
+            subareaId,
+            node_code: null,
+            timestamp: new Date().toISOString(),
+            linked_neurons: [],
+            strokes: [],
+            cards: [],
+            images: result.images,
+            viewport: result.initialViewport
+        };
+
+        backendNeurons.push(newMem);
+        await ThalamDB.putNeuron(newMem);
+        syncConnectomeAndViews();
+        updateBackupReminderUI();
+
+        closePdfImportModal();
+        if (appState.cortexOpen) toggleCortexView(false);
+        openExistingNeuron(newMem, newMem._mappedNodeCode || 'NODE', true);
+        showToast(`✓ PDF importato (${result.images.length} pag. · ${formatBytes(result.totalBytes)})`);
+    } catch (err) {
+        if (err && err.name === 'AbortError') {
+            showToast('Importazione PDF annullata');
+            return;
+        }
+        console.error('Errore importazione PDF:', err);
+        showToast('Errore durante l\'importazione del PDF');
+        if (pdfImportSession === session) {
+            session.importing = false;
+            if (confirmBtn) {
+                confirmBtn.disabled = false;
+                confirmBtn.textContent = 'Importa';
+            }
+        }
+    }
 }
 
 function closeImportBackupModal() {
@@ -1663,6 +2038,7 @@ function renderCortexIsolatedSpace(lobeKey) {
                 </div>
             </div>
             <div class="flex items-center gap-2 flex-shrink-0">
+                <button type="button" id="btn-cortex-iso-pdf" title="Importa PDF come lavagna in questo lobo" class="pill-icon-btn font-mono-code text-11">+ PDF</button>
                 <button type="button" id="btn-cortex-iso-new" class="liquid-btn px-3-5 py-2 rounded-xl text-xs font-mono-code font-semibold cursor-pointer">+ Nuova qui</button>
                 <button type="button" id="btn-cortex-iso-3d" class="text-xs font-mono-code px-3 py-2 rounded-xl bg-glass-7 hover-bg text-slate-200 cursor-pointer">TORNA AL 3D ✕</button>
             </div>
@@ -1677,6 +2053,7 @@ function renderCortexIsolatedSpace(lobeKey) {
     headerEl.appendChild(buildSubareasStripEl(lobeKey, allItems, cfg.hex));
 
     headerEl.querySelector('#btn-cortex-iso-all').addEventListener('click', () => setIsolatedLobe(null));
+    headerEl.querySelector('#btn-cortex-iso-pdf').addEventListener('click', () => triggerPdfImportPicker({ lobeKey, subareaId: activeSubFilter }));
     headerEl.querySelector('#btn-cortex-iso-new').addEventListener('click', () => createNewBoardNote(lobeKey, null, null, true, activeSubFilter));
     headerEl.querySelector('#btn-cortex-iso-3d').addEventListener('click', () => toggleCortexView(false));
     const subEl = headerEl.querySelector('.iso-lobe-subtitle');
@@ -2530,6 +2907,77 @@ function positionSearchPopover() {
     pop.style.maxHeight = `${maxH}px`;
 }
 
+function buildSubareaFilterStripHtml(lobeKey, activeFilter) {
+    const cfg = LOBE_CONFIG[lobeKey];
+    const hex = cfg ? cfg.hex : 'var(--accent-primary)';
+    const lobeMems = backendNeurons.filter((m) => getEffectiveLobe(m) === lobeKey);
+    const subareas = getSubareasForLobe(lobeKey);
+
+    let unassignedCount = 0;
+    const subCounts = {};
+    subareas.forEach((s) => { subCounts[s.id] = 0; });
+    lobeMems.forEach((m) => {
+        const sid = getEffectiveSubareaId(m, lobeKey);
+        if (sid && subCounts[sid] !== undefined) subCounts[sid] += 1;
+        else unassignedCount += 1;
+    });
+
+    let html = `
+        <button type="button" data-subarea="ALL" class="subarea-filter-chip ${activeFilter === 'ALL' ? 'is-active' : ''}" style="--chip-color:${hex};">
+            <span>Tutte</span>
+            <span class="subarea-filter-chip-count">· ${lobeMems.length}</span>
+        </button>
+        <button type="button" data-subarea="__NONE__" class="subarea-filter-chip ${activeFilter === '__NONE__' ? 'is-active' : ''}" style="--chip-color:${hex};">
+            <span>Generale</span>
+            <span class="subarea-filter-chip-count">· ${unassignedCount}</span>
+        </button>
+    `;
+
+    subareas.forEach((sub) => {
+        const isActive = activeFilter === sub.id;
+        html += `
+            <button type="button" data-subarea="${escapeHTML(sub.id)}" class="subarea-filter-chip ${isActive ? 'is-active' : ''}" style="--chip-color:${hex};">
+                <span>${escapeHTML(sub.name)}</span>
+                <span class="subarea-filter-chip-count">· ${subCounts[sub.id] || 0}</span>
+            </button>
+        `;
+    });
+    return html;
+}
+
+function renderSearchSubareaFilters() {
+    const container = document.getElementById('search-subarea-filters');
+    if (!container) return;
+
+    const lobeKey = appState.searchLobeFilter;
+    if (!lobeKey || lobeKey === 'ALL' || !LOBE_CONFIG[lobeKey]) {
+        appState.searchSubareaFilter = 'ALL';
+        container.classList.add('hidden');
+        container.innerHTML = '';
+        return;
+    }
+
+    const subareas = getSubareasForLobe(lobeKey);
+    if (
+        appState.searchSubareaFilter !== 'ALL' &&
+        appState.searchSubareaFilter !== '__NONE__' &&
+        !subareas.some((s) => s.id === appState.searchSubareaFilter)
+    ) {
+        appState.searchSubareaFilter = 'ALL';
+    }
+
+    container.classList.remove('hidden');
+    container.innerHTML = buildSubareaFilterStripHtml(lobeKey, appState.searchSubareaFilter);
+    container.querySelectorAll('[data-subarea]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            appState.searchSubareaFilter = btn.dataset.subarea || 'ALL';
+            renderSearchSubareaFilters();
+            renderSearchResults();
+        });
+    });
+}
+
 function renderSearchLobeFilters() {
     const container = document.getElementById('search-lobe-filters');
     if (!container) return;
@@ -2567,12 +3015,18 @@ function renderSearchLobeFilters() {
     container.querySelectorAll('[data-lobe]').forEach((btn) => {
         btn.addEventListener('click', (e) => {
             e.stopPropagation();
-            appState.searchLobeFilter = btn.dataset.lobe || 'ALL';
+            const nextLobe = btn.dataset.lobe || 'ALL';
+            if (appState.searchLobeFilter !== nextLobe) {
+                appState.searchSubareaFilter = 'ALL';
+            }
+            appState.searchLobeFilter = nextLobe;
             renderSearchLobeFilters();
             renderSearchIsolateBar();
             renderSearchResults();
         });
     });
+
+    renderSearchSubareaFilters();
 }
 
 function renderSearchIsolateBar() {
@@ -2626,10 +3080,13 @@ function openSearchPalette({ syncIsolation = false } = {}) {
     if (!pop) return;
     const wasHidden = pop.classList.contains('hidden');
     if (syncIsolation && wasHidden) {
-        appState.searchLobeFilter = appState.isolatedLobe || 'ALL';
+        const nextLobe = appState.isolatedLobe || 'ALL';
+        if (appState.searchLobeFilter !== nextLobe) appState.searchSubareaFilter = 'ALL';
+        appState.searchLobeFilter = nextLobe;
     }
     if (appState.searchLobeFilter !== 'ALL' && !LOBE_ORDER.includes(appState.searchLobeFilter)) {
         appState.searchLobeFilter = 'ALL';
+        appState.searchSubareaFilter = 'ALL';
     }
     pop.classList.remove('hidden');
     renderSearchLobeFilters();
@@ -2760,6 +3217,7 @@ function renderSearchResults() {
     const q = appState.searchQuery.toLowerCase().trim();
     const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
     const lobeFilter = appState.searchLobeFilter;
+    const subFilter = lobeFilter !== 'ALL' ? (appState.searchSubareaFilter || 'ALL') : 'ALL';
     appState.searchHighlightNodeIds.clear();
 
     const neuronTitleMap = new Map();
@@ -2772,6 +3230,10 @@ function renderSearchResults() {
         const effLobe = getEffectiveLobe(mem);
         if (lobeFilter !== 'ALL' && effLobe !== lobeFilter) return;
 
+        const subId = getEffectiveSubareaId(mem, effLobe);
+        if (subFilter === '__NONE__' && subId) return;
+        if (subFilter !== 'ALL' && subFilter !== '__NONE__' && subId !== subFilter) return;
+
         let score = 0;
         const titleClean = String(mem.title || '').replace(/_/g, ' ');
         const titleLower = titleClean.toLowerCase();
@@ -2779,7 +3241,6 @@ function renderSearchResults() {
         const allCardsLower = allCardsRaw.toLowerCase();
         const ocrTexts = extractBoardOcrTexts(mem);
         const ocrLower = ocrTexts.join('\n').toLowerCase();
-        const subId = getEffectiveSubareaId(mem, effLobe);
         const subareaName = getSubareaName(effLobe, subId);
         const subareaLower = subareaName.toLowerCase();
         const tags = extractBoardTags(mem, titleClean, allCardsRaw, ocrTexts);
@@ -3018,15 +3479,56 @@ function renderArchiveLobeChips() {
     });
 }
 
+function renderArchiveSubareaChips() {
+    const chipsEl = document.getElementById('archive-subarea-chips');
+    if (!chipsEl) return;
+
+    const lobeKey = appState.isolatedLobe;
+    if (!lobeKey || !LOBE_CONFIG[lobeKey]) {
+        appState.archiveSubareaFilter = 'ALL';
+        chipsEl.classList.add('hidden');
+        chipsEl.innerHTML = '';
+        return;
+    }
+
+    const subareas = getSubareasForLobe(lobeKey);
+    if (
+        appState.archiveSubareaFilter !== 'ALL' &&
+        appState.archiveSubareaFilter !== '__NONE__' &&
+        !subareas.some((s) => s.id === appState.archiveSubareaFilter)
+    ) {
+        appState.archiveSubareaFilter = 'ALL';
+    }
+
+    chipsEl.classList.remove('hidden');
+    chipsEl.innerHTML = buildSubareaFilterStripHtml(lobeKey, appState.archiveSubareaFilter);
+    chipsEl.querySelectorAll('[data-subarea]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            appState.archiveSubareaFilter = btn.dataset.subarea || 'ALL';
+            renderArchiveList();
+        });
+    });
+}
+
 function renderArchiveList() {
     renderArchiveLobeChips();
+    renderArchiveSubareaChips();
 
-    const filtered = appState.isolatedLobe
+    const lobeFiltered = appState.isolatedLobe
         ? backendNeurons.filter((m) => getEffectiveLobe(m) === appState.isolatedLobe)
         : backendNeurons;
 
+    const subFilter = appState.isolatedLobe ? (appState.archiveSubareaFilter || 'ALL') : 'ALL';
+    const filtered = subFilter === 'ALL'
+        ? lobeFiltered
+        : lobeFiltered.filter((m) => {
+            const sid = getEffectiveSubareaId(m, appState.isolatedLobe);
+            return subFilter === '__NONE__' ? !sid : sid === subFilter;
+        });
+
     const lbl = document.getElementById('archive-count-lbl');
-    if (lbl) lbl.textContent = filtered.length;
+    if (lbl) lbl.textContent = lobeFiltered.length;
     const container = document.getElementById('archive-list-container');
     if (!container) return;
     container.innerHTML = '';
@@ -3034,13 +3536,21 @@ function renderArchiveList() {
     if (filtered.length === 0) {
         if (appState.isolatedLobe && LOBE_CONFIG[appState.isolatedLobe]) {
             const isoLabel = getLobeDisplayLabel(appState.isolatedLobe);
+            const activeSubObj = (subFilter !== 'ALL' && subFilter !== '__NONE__')
+                ? getSubareasForLobe(appState.isolatedLobe).find((s) => s.id === subFilter)
+                : null;
+            const scopeLabel = activeSubObj
+                ? `${isoLabel} · ${activeSubObj.name}`
+                : (subFilter === '__NONE__' ? `${isoLabel} · Generale` : isoLabel);
             const emptyBox = document.createElement('div');
             emptyBox.className = 'py-6 px-3 text-center flex flex-col items-center gap-2-5';
             emptyBox.innerHTML = `
-                <p class="text-xs text-slate-400">Nessuna lavagna in <strong>${escapeHTML(isoLabel)}</strong>.</p>
-                <button type="button" class="liquid-btn px-3-5 py-2 rounded-xl text-11 font-mono-code font-semibold cursor-pointer">+ Nuova in ${escapeHTML(isoLabel)}</button>
+                <p class="text-xs text-slate-400">Nessuna lavagna in <strong>${escapeHTML(scopeLabel)}</strong>.</p>
+                <button type="button" class="liquid-btn px-3-5 py-2 rounded-xl text-11 font-mono-code font-semibold cursor-pointer">+ Nuova in ${escapeHTML(scopeLabel)}</button>
             `;
-            emptyBox.querySelector('button').addEventListener('click', () => createNewBoardNote(appState.isolatedLobe));
+            emptyBox.querySelector('button').addEventListener('click', () => {
+                createNewBoardNote(appState.isolatedLobe, null, null, true, activeSubObj ? activeSubObj.id : null);
+            });
             container.appendChild(emptyBox);
         } else {
             container.innerHTML = `<p class="text-xs text-slate-400 py-6 text-center">Nessuna lavagna salvata.</p>`;
@@ -3079,6 +3589,19 @@ function renderArchiveList() {
         const actions = document.createElement('div');
         actions.className = 'flex items-center gap-1 flex-shrink-0';
 
+        const splitBtn = document.createElement('button');
+        splitBtn.type = 'button';
+        splitBtn.className = 'px-2 py-1 rounded-lg bg-glass-6 hover-bg text-slate-300 text-10 font-mono-code cursor-pointer flex items-center';
+        splitBtn.innerHTML = `<svg style="width:12px;height:12px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="4" x2="12" y2="20"/></svg>`;
+        splitBtn.title = 'Apri come riferimento (Split sola lettura)';
+        splitBtn.setAttribute('aria-label', 'Apri in Split sola lettura');
+        splitBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            toggleArchiveDrawer(false);
+            if (appState.activeView !== 'board') switchView('board');
+            if (splitRefCtrl) splitRefCtrl.open(mem.id);
+        });
+
         const dup = document.createElement('button');
         dup.type = 'button';
         dup.className = 'px-2 py-1 rounded-lg bg-glass-6 hover-bg text-slate-300 text-10 font-mono-code cursor-pointer flex items-center';
@@ -3100,6 +3623,7 @@ function renderArchiveList() {
             deleteNeuronById(mem.id);
         });
 
+        actions.appendChild(splitBtn);
         actions.appendChild(dup);
         actions.appendChild(del);
         row.appendChild(info);
@@ -3448,24 +3972,33 @@ function bindUIEvents() {
         }
     });
 
-    // Sinapsi
-    document.getElementById('synapse-link-btn').addEventListener('click', (e) => toggleSynapsePicker(e));
-    document.getElementById('btn-close-synapse').addEventListener('click', (e) => toggleSynapsePicker(e, false));
-    document.getElementById('synapse-search-input').addEventListener('input', renderSynapsePickerList);
-    document.getElementById('synapse-picker-list').addEventListener('click', (e) => {
-        const btn = e.target.closest('[data-toggle-link]');
-        if (btn) toggleLinkedNeuron(btn.dataset.toggleLink);
-    });
-    document.getElementById('note-attachments-bar').addEventListener('click', (e) => {
-        const jumpBtn = e.target.closest('[data-jump-neuron]');
-        if (jumpBtn) {
-            const target = backendNeurons.find((n) => n.id === jumpBtn.dataset.jumpNeuron);
-            if (target) focusAndOpenMemory(target);
-            return;
-        }
-        const unlinkBtn = e.target.closest('[data-unlink-neuron]');
-        if (unlinkBtn) toggleLinkedNeuron(unlinkBtn.dataset.unlinkNeuron);
-    });
+    // Sinapsi (pulsante rimosso dalla top bar mobile; listener protetti per retrocompatibilità)
+    const synBtn = document.getElementById('synapse-link-btn');
+    const synCloseBtn = document.getElementById('btn-close-synapse');
+    const synSearchInp = document.getElementById('synapse-search-input');
+    const synPickerList = document.getElementById('synapse-picker-list');
+    const attachBar = document.getElementById('note-attachments-bar');
+    if (synBtn) synBtn.addEventListener('click', (e) => toggleSynapsePicker(e));
+    if (synCloseBtn) synCloseBtn.addEventListener('click', (e) => toggleSynapsePicker(e, false));
+    if (synSearchInp) synSearchInp.addEventListener('input', renderSynapsePickerList);
+    if (synPickerList) {
+        synPickerList.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-toggle-link]');
+            if (btn) toggleLinkedNeuron(btn.dataset.toggleLink);
+        });
+    }
+    if (attachBar) {
+        attachBar.addEventListener('click', (e) => {
+            const jumpBtn = e.target.closest('[data-jump-neuron]');
+            if (jumpBtn) {
+                const target = backendNeurons.find((n) => n.id === jumpBtn.dataset.jumpNeuron);
+                if (target) focusAndOpenMemory(target);
+                return;
+            }
+            const unlinkBtn = e.target.closest('[data-unlink-neuron]');
+            if (unlinkBtn) toggleLinkedNeuron(unlinkBtn.dataset.unlinkNeuron);
+        });
+    }
 
     // Archivio, Nuova Lavagna, PDF, Centra, Zen
     document.getElementById('btn-archive-toggle').addEventListener('click', () => toggleArchiveDrawer());
@@ -3490,6 +4023,74 @@ function bindUIEvents() {
             onToast: showToast
         });
     });
+
+    // Pannello Riferimento / Split interno (sola lettura)
+    const splitRefBtn = document.getElementById('btn-split-reference');
+    if (splitRefBtn) {
+        splitRefBtn.addEventListener('click', () => {
+            if (splitRefCtrl) splitRefCtrl.toggle();
+        });
+    }
+
+    // Importazione PDF -> Lavagna (trigger & modale)
+    const cortexPdfBtn = document.getElementById('btn-cortex-import-pdf');
+    if (cortexPdfBtn) {
+        cortexPdfBtn.addEventListener('click', () => triggerPdfImportPicker());
+    }
+    const archivePdfBtn = document.getElementById('btn-archive-import-pdf');
+    if (archivePdfBtn) {
+        archivePdfBtn.addEventListener('click', () => {
+            const sub = (appState.isolatedLobe && appState.archiveSubareaFilter !== 'ALL' && appState.archiveSubareaFilter !== '__NONE__')
+                ? appState.archiveSubareaFilter
+                : null;
+            triggerPdfImportPicker({ lobeKey: appState.isolatedLobe, subareaId: sub });
+        });
+    }
+    const pdfFileInp = document.getElementById('pdf-import-input');
+    if (pdfFileInp) {
+        pdfFileInp.addEventListener('change', (e) => {
+            const file = e.target.files && e.target.files[0];
+            e.target.value = '';
+            if (file) openPdfImportModalFromFile(file);
+        });
+    }
+    const pdfCloseBtn = document.getElementById('btn-pdf-import-close');
+    const pdfCancelBtn = document.getElementById('btn-pdf-import-cancel');
+    const pdfConfirmBtn = document.getElementById('btn-pdf-import-confirm');
+    const pdfLobeSel = document.getElementById('pdf-import-lobe');
+    const pdfRangeInp = document.getElementById('pdf-range-input');
+    const pdfSelAllBtn = document.getElementById('btn-pdf-select-all');
+    const pdfSelNoneBtn = document.getElementById('btn-pdf-select-none');
+    if (pdfCloseBtn) pdfCloseBtn.addEventListener('click', closePdfImportModal);
+    if (pdfCancelBtn) pdfCancelBtn.addEventListener('click', closePdfImportModal);
+    if (pdfConfirmBtn) pdfConfirmBtn.addEventListener('click', executePdfImport);
+    if (pdfLobeSel) {
+        pdfLobeSel.addEventListener('change', () => {
+            populatePdfImportSubareaSelect(pdfLobeSel.value, null);
+        });
+    }
+    if (pdfRangeInp) {
+        pdfRangeInp.addEventListener('input', updatePdfImportSelectionSummary);
+    }
+    document.querySelectorAll('.pdf-mode-tab').forEach((btn) => {
+        btn.addEventListener('click', () => setPdfImportMode(btn.dataset.pdfMode || 'all'));
+    });
+    if (pdfSelAllBtn) {
+        pdfSelAllBtn.addEventListener('click', () => {
+            if (!pdfImportSession || pdfImportSession.importing) return;
+            pdfImportSession.pickedPages = new Set(Array.from({ length: pdfImportSession.numPages }, (_, i) => i + 1));
+            document.querySelectorAll('#pdf-pages-grid [data-pick-page]').forEach((b) => b.classList.add('is-selected'));
+            updatePdfImportSelectionSummary();
+        });
+    }
+    if (pdfSelNoneBtn) {
+        pdfSelNoneBtn.addEventListener('click', () => {
+            if (!pdfImportSession || pdfImportSession.importing) return;
+            pdfImportSession.pickedPages.clear();
+            document.querySelectorAll('#pdf-pages-grid [data-pick-page]').forEach((b) => b.classList.remove('is-selected'));
+            updatePdfImportSelectionSummary();
+        });
+    }
 
     // Dock Strumenti Verticale
     document.querySelectorAll('.dock-tool-btn').forEach((btn) => {
@@ -3740,8 +4341,10 @@ function bindUIEvents() {
             closeBoardPopovers();
             closeSettingsModal();
             closeImportBackupModal();
+            closePdfImportModal();
             toggleSynapsePicker(null, false);
             toggleArchiveDrawer(false);
+            if (splitRefCtrl && splitRefCtrl.isOpen()) splitRefCtrl.close();
             if (boardCtrl) {
                 boardCtrl.hideCardFormatToolbar();
                 boardCtrl.closeOcrPreviewModal();
@@ -3754,6 +4357,7 @@ function bindUIEvents() {
     const handleViewportResize = () => {
         if (brainEngine) brainEngine.resize();
         if (boardCtrl) boardCtrl.resize();
+        if (splitRefCtrl) splitRefCtrl.resize();
         updateCortexLayoutSpacing();
         positionSearchPopover();
     };
@@ -3871,6 +4475,25 @@ async function bootstrap() {
                 availableModels: nextList
             };
             await persistOcrPrefs();
+        }
+    });
+
+    // Istanzia Pannello Riferimento / Split interno (sola lettura)
+    splitRefCtrl = createSplitReferenceController({
+        getNeurons: () => backendNeurons,
+        getActiveNeuronId: () => appState.activeNeuronId,
+        getPaperTheme: () => appState.paperTheme,
+        getDockSide: () => appState.dockSide,
+        getLobeDisplayLabel,
+        getSubareaName,
+        getEffectiveLobe,
+        getEffectiveSubareaId,
+        onOpenInMainEditor: (targetMem) => {
+            if (targetMem) focusAndOpenMemory(targetMem);
+        },
+        onVisibilityChange: (visible) => {
+            const btn = document.getElementById('btn-split-reference');
+            if (btn) btn.classList.toggle('is-active', Boolean(visible));
         }
     });
 

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'thalam-vault-v26';
+const CACHE_NAME = 'thalam-vault-v27';
 const NETWORK_TIMEOUT_MS = 2500;
 
 const ASSETS_TO_CACHE = [
@@ -13,6 +13,10 @@ const ASSETS_TO_CACHE = [
   './js/brain3d.js',
   './js/board.js',
   './js/pdf-export.js',
+  './js/pdf-import.js',
+  './js/split-reference.js',
+  './js/vendor/pdf.min.mjs',
+  './js/vendor/pdf.worker.min.mjs',
   './js/main.js'
 ];
 

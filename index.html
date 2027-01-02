@@ -95,8 +95,8 @@
                                 <input
                                     type="text"
                                     id="vault-search-input"
-                                    placeholder="Cerca note, #tag, sotto-aree..."
-                                    class="bg-transparent text-xs text-white focus-none w-32 sm-w-44 select-text"
+                                    placeholder="Cerca note o #tag..."
+                                    class="bg-transparent text-xs text-white focus-none w-36 sm-w-44 select-text"
                                 >
                                 <button id="clear-search-btn" type="button" class="hidden text-xs text-slate-400 hover-white px-1 cursor-pointer">✕</button>
                             </div>
@@ -113,6 +113,7 @@
                                     </div>
                                 </div>
                                 <div id="search-lobe-filters" class="search-lobe-filters"></div>
+                                <div id="search-subarea-filters" class="hidden search-subarea-filters"></div>
                                 <div id="search-isolate-bar" class="hidden search-isolate-bar"></div>
                                 <div id="search-results-list" class="search-results-list"></div>
                             </div>
@@ -163,9 +164,17 @@
                             <span class="text-xs font-mono-code tracking-20 uppercase text-white font-semibold truncate">MAPPA CORTICALE // ORGANIZZAZIONE LOBARE</span>
                             <span class="hidden sm-inline text-11 font-mono-code text-slate-400">Trascina una lavagna tra le righe o clicca sul sottotitolo per rinominarlo</span>
                         </div>
-                        <button id="btn-cortex-back" type="button" class="text-xs font-mono-code px-3 py-1-5 rounded-xl bg-glass-7 hover-bg text-slate-200 cursor-pointer flex-shrink-0">
-                            TORNA AL 3D ✕
-                        </button>
+                        <div class="flex items-center gap-2 flex-shrink-0">
+                            <button id="btn-cortex-import-pdf" type="button" title="Importa un file PDF come nuova lavagna" class="pill-icon-btn font-mono-code text-11">
+                                <svg class="thalam-icon-sm accent-text" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M12 18v-6"/><path d="m9 15 3-3 3 3"/>
+                                </svg>
+                                <span>+ PDF</span>
+                            </button>
+                            <button id="btn-cortex-back" type="button" class="text-xs font-mono-code px-3 py-1-5 rounded-xl bg-glass-7 hover-bg text-slate-200 cursor-pointer flex-shrink-0">
+                                TORNA AL 3D ✕
+                            </button>
+                        </div>
                     </div>
                     <div id="cortex-lanes-container"></div>
                     <div id="cortex-isolated-view" class="hidden"></div>
@@ -365,25 +374,6 @@
                             <option value="">Generale</option>
                         </select>
 
-                        <div class="relative flex-shrink-0" id="synapse-picker-wrapper">
-                            <button type="button" id="synapse-link-btn" title="Collega questa lavagna ad altri neuroni nel cervello 3D" class="pill-icon-btn font-mono-code text-11">
-                                <svg class="thalam-icon-sm accent-text" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                                    <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>
-                                </svg>
-                                <span>Sinapsi</span>
-                                <span id="synapse-link-count" class="hidden px-1 rounded bg-sky-tint-25 text-sky-300">0</span>
-                            </button>
-
-                            <div id="synapse-picker-popover" class="hidden absolute left-0 mt-1-5 w-72 rounded-xl bg-popover border-15 p-2-5 z-50" style="box-shadow:0 20px 40px rgba(0,0,0,0.85);">
-                                <div class="flex items-center justify-between mb-1-5">
-                                    <span class="text-10 font-mono-code uppercase tracking-wider text-slate-400">Collega Neuroni</span>
-                                    <button id="btn-close-synapse" type="button" class="text-10 text-slate-500 hover-white cursor-pointer">✕</button>
-                                </div>
-                                <input type="text" id="synapse-search-input" placeholder="Filtra lavagne..." class="w-full mb-2 px-2 py-1 rounded-lg bg-glass-6 border-1 text-11 text-white focus-border select-text">
-                                <div id="synapse-picker-list" class="max-h-48 overflow-y-auto space-y-1 pr-0-5"></div>
-                            </div>
-                        </div>
-
                         <span id="save-status-pill" title="Stato salvataggio IndexedDB" class="px-2 py-1 rounded-xl bg-glass-4 text-11 font-mono-code text-emerald-300 flex-shrink-0">
                             ✓
                         </span>
@@ -405,6 +395,11 @@
                     </button>
                     <button id="btn-new-board" type="button" title="Crea nuova lavagna" class="liquid-btn px-3 py-1-5 rounded-xl text-11 font-mono-code font-semibold cursor-pointer">
                         + NUOVA
+                    </button>
+                    <button id="btn-split-reference" type="button" title="Apri lavagna di riferimento (Split sola lettura)" aria-label="Pannello riferimento Split" class="pill-icon-btn" style="padding:0 9px;">
+                        <svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                            <rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="4" x2="12" y2="20"/>
+                        </svg>
                     </button>
                     <button id="btn-export-pdf" type="button" title="Esporta lavagna in PDF A4" class="pill-icon-btn" style="padding:0 9px;">
                         <svg class="thalam-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -612,13 +607,59 @@
                 <!-- Overlay Archivio Rapido Lavagne -->
                 <div id="archive-backdrop" class="hidden"></div>
                 <div id="archive-drawer" class="hidden liquid-glass">
-                    <div class="flex items-center justify-between p-4 border-b-10">
+                    <div class="flex items-center justify-between gap-2 p-4 border-b-10">
                         <span class="text-xs font-mono-code uppercase tracking-wider accent-text">Archivio Lavagne</span>
-                        <button id="btn-close-archive" type="button" class="text-xs font-mono-code text-slate-400 hover-white cursor-pointer">CHIUDI ✕</button>
+                        <div class="flex items-center gap-2">
+                            <button id="btn-archive-import-pdf" type="button" title="Importa un PDF come nuova lavagna" class="px-2-5 py-1 rounded-xl bg-glass-8 hover-bg border-15 text-10 font-mono-code text-slate-200 cursor-pointer flex items-center gap-1">
+                                <svg style="width:12px;height:12px;" class="accent-text" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M12 18v-6"/><path d="m9 15 3-3 3 3"/>
+                                </svg>
+                                <span>+ PDF</span>
+                            </button>
+                            <button id="btn-close-archive" type="button" class="text-xs font-mono-code text-slate-400 hover-white cursor-pointer">CHIUDI ✕</button>
+                        </div>
                     </div>
                     <div id="archive-lobe-chips" class="archive-lobe-chips border-b-10"></div>
+                    <div id="archive-subarea-chips" class="hidden archive-subarea-chips border-b-10"></div>
                     <div id="archive-list-container" class="flex-1 overflow-y-auto p-3 space-y-2"></div>
                 </div>
+
+                <!-- Pannello Riferimento / Split Interno (Sola Lettura, Ridimensionabile) -->
+                <aside id="split-ref-panel" class="hidden liquid-glass split-mode-docked-left" aria-label="Pannello riferimento sola lettura">
+                    <div id="split-ref-drag-header" class="split-ref-header">
+                        <span class="split-ref-badge" title="Consultazione in sola lettura">RIF</span>
+                        <select id="split-ref-select" title="Scegli lavagna da consultare in sola lettura" aria-label="Lavagna di riferimento"></select>
+                        <button id="btn-split-mode-toggle" type="button" title="Alterna tra pannello laterale (Split) e finestra flottante" class="split-ref-icon-btn">
+                            <svg style="width:13px;height:13px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <rect x="3" y="4" width="18" height="16" rx="2"/><rect x="11" y="9" width="8" height="8" rx="1"/>
+                            </svg>
+                        </button>
+                        <button id="btn-split-close" type="button" title="Chiudi pannello riferimento (ESC)" aria-label="Chiudi riferimento" class="split-ref-icon-btn">✕</button>
+                    </div>
+                    <div class="split-ref-toolbar">
+                        <div class="flex items-center gap-1">
+                            <button id="btn-split-zoom-out" type="button" title="Riduci zoom" class="split-ref-icon-btn">−</button>
+                            <button id="btn-split-zoom-fit" type="button" title="Adatta contenuto alla vista" class="split-ref-icon-btn">
+                                <span id="split-ref-zoom-lbl">100%</span>
+                            </button>
+                            <button id="btn-split-zoom-in" type="button" title="Aumenta zoom" class="split-ref-icon-btn">+</button>
+                        </div>
+                        <div class="flex items-center gap-1">
+                            <button id="btn-split-side-toggle" type="button" title="Sposta pannello Split a sinistra o destra" class="split-ref-icon-btn">⇄</button>
+                            <button id="btn-split-open-full" type="button" title="Apri questa lavagna nell'editor principale" class="split-ref-icon-btn">Apri ↗</button>
+                        </div>
+                    </div>
+                    <div id="split-ref-stage" class="split-ref-stage">
+                        <canvas id="split-ref-canvas"></canvas>
+                        <div id="split-ref-empty" class="hidden split-ref-empty"></div>
+                    </div>
+                    <div id="split-ref-resize-edge" class="split-ref-resize-edge" title="Trascina per ridimensionare"></div>
+                    <div id="split-ref-resize-corner" class="split-ref-resize-corner" title="Trascina per ridimensionare">
+                        <svg style="width:12px;height:12px;" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                            <path d="M14 6 6 14"/><path d="M14 10 10 14"/>
+                        </svg>
+                    </div>
+                </aside>
 
             </section>
         </div>
@@ -874,6 +915,90 @@
             </div>
             <div class="flex justify-end pt-1">
                 <button id="btn-import-cancel" type="button" class="px-3-5 py-1-5 rounded-xl bg-glass-6 hover-bg text-xs font-mono-code text-slate-300 cursor-pointer">Annulla</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==========================================================================
+         MODALE IMPORTAZIONE LAVAGNA DA PDF (CLIENT-SIDE PDF.JS)
+         ========================================================================== -->
+    <input type="file" id="pdf-import-input" accept=".pdf,application/pdf" class="hidden">
+
+    <div id="pdf-import-modal" class="hidden fixed inset-0 z-50 bg-black-75 flex items-center justify-center p-4">
+        <div class="liquid-glass pdf-import-card w-full rounded-3xl border-20 p-5 flex flex-col gap-3-5">
+            <div class="flex items-center justify-between gap-2 border-b-10 pb-2-5">
+                <div class="min-w-0">
+                    <span class="text-10 font-mono-code tracking-20 accent-text uppercase">IMPORTA PDF → LAVAGNA</span>
+                    <h3 id="pdf-import-filename" class="text-sm font-bold text-white truncate mt-0-5">Documento.pdf</h3>
+                </div>
+                <button id="btn-pdf-import-close" type="button" class="px-2-5 py-1 rounded-xl bg-glass-10 hover-bg text-xs font-mono-code text-slate-200 cursor-pointer flex-shrink-0">ESC ✕</button>
+            </div>
+
+            <div class="grid grid-cols-1 sm-grid-2 gap-2-5">
+                <div>
+                    <label for="pdf-import-title" class="block text-10 font-mono-code uppercase text-slate-400 mb-1">Titolo lavagna</label>
+                    <input id="pdf-import-title" type="text" placeholder="Nome lavagna..." class="w-full rounded-xl bg-glass-6 border-15 px-3 py-2 text-xs text-white focus-border select-text">
+                </div>
+                <div class="grid grid-cols-2 gap-2">
+                    <div>
+                        <label for="pdf-import-lobe" class="block text-10 font-mono-code uppercase text-slate-400 mb-1">Lobo</label>
+                        <select id="pdf-import-lobe" class="w-full rounded-xl bg-glass-6 border-15 px-2-5 py-2 text-xs font-mono-code text-white focus-border"></select>
+                    </div>
+                    <div>
+                        <label for="pdf-import-subarea" class="block text-10 font-mono-code uppercase text-slate-400 mb-1">Sotto-area</label>
+                        <select id="pdf-import-subarea" class="w-full rounded-xl bg-glass-6 border-15 px-2-5 py-2 text-xs font-mono-code text-white focus-border">
+                            <option value="">Generale</option>
+                        </select>
+                    </div>
+                </div>
+            </div>
+
+            <div class="space-y-2 pt-1 border-t-10">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="pdf-mode-tabs" role="tablist" aria-label="Selezione pagine PDF">
+                        <button type="button" data-pdf-mode="all" class="pdf-mode-tab is-active">Tutte</button>
+                        <button type="button" data-pdf-mode="range" class="pdf-mode-tab">Intervallo</button>
+                        <button type="button" data-pdf-mode="pick" class="pdf-mode-tab">Selezione</button>
+                    </div>
+                    <span id="pdf-import-selection-info" class="text-10 font-mono-code text-slate-300">0 pagine selezionate</span>
+                </div>
+
+                <!-- Modalità Intervallo -->
+                <div id="pdf-range-box" class="hidden space-y-1-5">
+                    <input id="pdf-range-input" type="text" placeholder="Es. 1-5, 8, 10-12" class="w-full rounded-xl bg-glass-6 border-15 px-3 py-2 text-xs font-mono-code text-white focus-border select-text">
+                    <p id="pdf-range-hint" class="text-10 text-slate-400">Inserisci pagine o intervalli separati da virgola (es. 1-4, 7).</p>
+                </div>
+
+                <!-- Modalità Selezione Manuale -->
+                <div id="pdf-pick-box" class="hidden space-y-2">
+                    <div class="flex items-center justify-between gap-2">
+                        <span class="text-10 text-slate-400">Tocca le pagine da includere nella lavagna</span>
+                        <div class="flex items-center gap-1-5">
+                            <button id="btn-pdf-select-all" type="button" class="px-2 py-0-5 rounded-lg bg-glass-8 hover-bg text-10 font-mono-code text-slate-200 cursor-pointer">Tutte</button>
+                            <button id="btn-pdf-select-none" type="button" class="px-2 py-0-5 rounded-lg bg-glass-5 hover-bg text-10 font-mono-code text-slate-400 cursor-pointer">Nessuna</button>
+                        </div>
+                    </div>
+                    <div id="pdf-pages-grid" class="pdf-pages-grid"></div>
+                </div>
+            </div>
+
+            <!-- Barra avanzamento importazione -->
+            <div id="pdf-progress-box" class="hidden space-y-1-5 pt-1">
+                <div class="flex items-center justify-between gap-2 text-10 font-mono-code">
+                    <span id="pdf-progress-label" class="text-slate-200">Preparazione pagine...</span>
+                    <span id="pdf-progress-size" class="accent-text">0 KB</span>
+                </div>
+                <div class="pdf-progress-track">
+                    <div id="pdf-progress-fill" class="pdf-progress-fill"></div>
+                </div>
+            </div>
+
+            <div class="flex items-center justify-between gap-2 pt-2 border-t-10">
+                <span class="text-10 text-slate-400">Compressione WebP/JPEG (~0.80) · pagine impilate in verticale</span>
+                <div class="flex items-center gap-2 flex-shrink-0">
+                    <button id="btn-pdf-import-cancel" type="button" class="px-3-5 py-2 rounded-xl bg-glass-6 hover-bg text-xs font-mono-code text-slate-300 cursor-pointer">Annulla</button>
+                    <button id="btn-pdf-import-confirm" type="button" class="liquid-btn px-4 py-2 rounded-xl text-xs font-semibold tracking-wider uppercase cursor-pointer">Importa</button>
+                </div>
             </div>
         </div>
     </div>

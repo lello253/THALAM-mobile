@@ -14,7 +14,8 @@
     "@capacitor/app": "^9.0.3",
     "@capacitor/core": "^9.2.1",
     "@capacitor/filesystem": "^8.1.7",
-    "@capacitor/share": "^9.0.3"
+    "@capacitor/share": "^9.0.3",
+    "pdfjs-dist": "^6.5.438"
   },
   "devDependencies": {
     "@capacitor/assets": "^4.0.0",
